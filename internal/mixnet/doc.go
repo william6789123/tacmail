@@ -1,6 +1,9 @@
-// Package mixnet provides an offline-only simulator for fixed-size packets,
-// replay checks, batch shuffling, and onion-layer state transitions.
+// Package mixnet provides experimental fixed-size onion packet primitives,
+// batch/cover scheduling, and an offline-only mixnet simulator.
 //
-// The simulator does not encrypt or authenticate layers and does not provide
-// sender anonymity. Do not pass sensitive plaintext to it.
+// The onion primitives authenticate each X25519-derived AES-GCM layer. They do
+// not provide a complete node runtime, SMTP receiver, or a
+// global-passive-adversary anonymity guarantee. Batch and cover scheduling
+// require a caller to dispatch packets. The simulator does not encrypt or
+// authenticate layers; use synthetic test data only.
 package mixnet

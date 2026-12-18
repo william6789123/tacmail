@@ -157,7 +157,7 @@ func TestProcessorEnforcesAntiDowngradeAndDoesNotStoreG2G(t *testing.T) {
 		provider := &testProvider{suite: cryptocore.SuiteV2HybridPQC}
 		processor := newTestProcessor(t, store, provider, cryptocore.Policy{})
 		envelope := validEnvelope("77777777-7777-4777-8777-777777777777", 1, nil)
-		envelope.Track = framing.TrackG2GAnon
+		envelope.Track = framing.TrackPrivateRelay
 		err := processor.ProcessBroadcast(
 			context.Background(),
 			envelope,

@@ -12,13 +12,14 @@ import (
 )
 
 var (
-	ErrDuplicateMessage   = errors.New("storage: message ID has already been processed")
-	ErrStalePolicy        = errors.New("storage: policy update is older than the current policy")
-	ErrInvalidSupersedes  = errors.New("storage: supersedes reference is not the active message")
-	ErrSequenceConflict   = errors.New("storage: sequence number already exists in thread")
-	ErrSequenceOutOfRange = errors.New("storage: sequence number exceeds SQLite integer range")
-	ErrInvalidTrack       = errors.New("storage: unsupported message track")
-	ErrNotFound           = errors.New("storage: record not found")
+	ErrDuplicateMessage    = errors.New("storage: message ID has already been processed")
+	ErrStalePolicy         = errors.New("storage: policy update is older than the current policy")
+	ErrInvalidSupersedes   = errors.New("storage: supersedes reference is not the active message")
+	ErrSequenceConflict    = errors.New("storage: sequence number already exists in thread")
+	ErrSequenceOutOfRange  = errors.New("storage: sequence number exceeds SQLite integer range")
+	ErrInvalidTrack        = errors.New("storage: unsupported message track")
+	ErrInvalidPrivateRelay = errors.New("storage: invalid private relay message")
+	ErrNotFound            = errors.New("storage: record not found")
 )
 
 type Message struct {
@@ -148,6 +149,81 @@ func (s *Store) CommitBroadcast(ctx context.Context, envelope framing.Envelope) 
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit verified broadcast: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) CommitPrivateRelay(ctx context.Context, envelope framing.Envelope) error {
+	if err := envelope.Validate(); err != nil {
+		return fmt.Errorf("validate private relay envelope: %w", err)
+	}
+	if envelope.Track != framing.TrackPrivateRelay || envelope.Supersedes != nil {
+		return ErrInvalidPrivateRelay
+	}
+	if envelope.Seq > math.MaxInt64 {
+		return ErrSequenceOutOfRange
+	}
+	db, err := s.database()
+	if err != nil {
+		return err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin private relay transaction: %w", err)
+	}
+	defer tx.Rollback()
+
+	seenAt := time.Now().UTC().Format(time.RFC3339Nano)
+	result, err := tx.ExecContext(ctx,
+		"INSERT INTO seen_msg_ids (msg_id, seen_at) VALUES (?, ?) ON CONFLICT(msg_id) DO NOTHING",
+		string(envelope.MsgID), seenAt,
+	)
+	if err != nil {
+		return fmt.Errorf("record processed private message ID: %w", err)
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check processed private message ID: %w", err)
+	}
+	if inserted == 0 {
+		return ErrDuplicateMessage
+	}
+
+	var sequenceExists int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS(
+			SELECT 1 FROM messages WHERE thread_id = ? AND track = ? AND seq = ?
+		)`,
+		envelope.ThreadID,
+		string(framing.TrackPrivateRelay),
+		int64(envelope.Seq),
+	).Scan(&sequenceExists); err != nil {
+		return fmt.Errorf("check private relay sequence: %w", err)
+	}
+	if sequenceExists == 1 {
+		return ErrSequenceConflict
+	}
+
+	_, err = tx.ExecContext(ctx,
+		`INSERT INTO messages
+			(msg_id, thread_id, track, cipher_suite_id, seq, created_at, expires_at,
+			 supersedes, sender_id, body)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+		string(envelope.MsgID),
+		envelope.ThreadID,
+		string(envelope.Track),
+		string(envelope.CipherSuiteID),
+		int64(envelope.Seq),
+		envelope.CreatedAt.UTC().Format(time.RFC3339Nano),
+		envelope.ExpiresAt.UTC().Format(time.RFC3339Nano),
+		envelope.SenderID,
+		envelope.Body,
+	)
+	if err != nil {
+		return fmt.Errorf("store verified private relay message: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit verified private relay message: %w", err)
 	}
 	return nil
 }

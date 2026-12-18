@@ -1,13 +1,15 @@
 # TACMAIL
 
 TACMAIL is a Go 1.27.5+ prototype for validating and delivering signed public
-broadcast messages. It includes offline PKI validation, cryptographic suite
-selection, a SQLite-backed processor, and a single-relay TLS SMTP path.
+broadcast messages. It also contains experimental private-relay cryptographic,
+fixed-size onion, Dead Drop storage, TLS SMTP egress, and multipath failover
+components.
 
 This repository is a software prototype, not a production communications
-service. It includes a loopback-only local UI for verified public broadcasts,
-but does not provide G2G anonymity, Mixnet routing, Dead Drops, traffic padding,
-or a running public API. Do not send sensitive information through it.
+service. The private-relay components are not yet wired into the node's
+network receiver, provisioning reload, or local UI. There is no end-to-end
+G2G anonymity or GPA-resistance guarantee. Do not send sensitive information
+through it.
 
 ## Checks
 
@@ -28,8 +30,9 @@ The node starts a PIN-protected interface on `http://127.0.0.1:8080`. Set
 `TACMAIL_LOCAL_PIN` to a 6-12 digit PIN before running `go run ./cmd/node`.
 The optional `TACMAIL_DB_DSN` setting defaults to `file:tacmail.db`.
 The interface shows stored, verified public broadcasts and aggregate local
-queue/quarantine counts. G2G sending, Mixnet routing, and cover traffic are not
-implemented; the UI explicitly marks those functions unavailable. The optional
+queue/quarantine counts. G2G sending is not enabled in the UI because node
+identity activation, relay receiver wiring, and the complete route lifecycle
+are not yet integrated. The optional
 `TACMAIL_BUNDLE_PATH` setting defaults to `tacmail.resil`; an authenticated
 local page can validate and store an encrypted `.resil` package with mode 0600.
 Package import does not hot-reload identity or activate G2G services.

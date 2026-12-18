@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -27,6 +28,101 @@ func TestOpenEnablesWALAndBusyTimeout(t *testing.T) {
 	}
 	if busyTimeout != BusyTimeoutMilliseconds {
 		t.Fatalf("busy_timeout = %d, want %d", busyTimeout, BusyTimeoutMilliseconds)
+	}
+}
+
+func TestOpenMigratesLegacyPrivateTrackValues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	legacyDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacySchema := []string{
+		`CREATE TABLE messages (
+			msg_id TEXT PRIMARY KEY,
+			thread_id TEXT NOT NULL,
+			track TEXT NOT NULL CHECK (track IN ('g2g_anon', 'public_broadcast')),
+			cipher_suite_id TEXT NOT NULL,
+			seq INTEGER NOT NULL CHECK (seq >= 0),
+			created_at TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			supersedes TEXT,
+			superseded_by TEXT,
+			sender_id TEXT NOT NULL,
+			body BLOB NOT NULL,
+			UNIQUE (thread_id, track, seq)
+		)`,
+		`CREATE INDEX messages_thread_idx ON messages (thread_id, track, seq)`,
+		`CREATE TABLE outbox_queue (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			msg_id TEXT NOT NULL UNIQUE,
+			track TEXT NOT NULL CHECK (track IN ('g2g_anon', 'public_broadcast')),
+			payload BLOB NOT NULL,
+			retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+			next_retry_at TEXT NOT NULL,
+			status TEXT NOT NULL CHECK (status IN ('queued', 'retrying', 'sent', 'failed')),
+			created_at TEXT NOT NULL
+		)`,
+		`CREATE INDEX outbox_due_idx ON outbox_queue (status, next_retry_at)`,
+	}
+	for _, statement := range legacySchema {
+		if _, err := legacyDB.Exec(statement); err != nil {
+			t.Fatalf("create legacy schema: %v", err)
+		}
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := legacyDB.Exec(
+		`INSERT INTO messages
+			(msg_id, thread_id, track, cipher_suite_id, seq, created_at, expires_at, sender_id, body)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "private-thread", "g2g_anon",
+		string(framing.CipherSuiteV2HybridPQC), 1, now, time.Now().UTC().Add(time.Hour).Format(time.RFC3339Nano),
+		"legacy-sender", []byte("ciphertext"),
+	); err != nil {
+		t.Fatalf("insert legacy message: %v", err)
+	}
+	if _, err := legacyDB.Exec(
+		`INSERT INTO outbox_queue
+			(msg_id, track, payload, retry_count, next_retry_at, status, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "g2g_anon", []byte("queued ciphertext"),
+		0, now, string(OutboxQueued), now,
+	); err != nil {
+		t.Fatalf("insert legacy outbox item: %v", err)
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatalf("close legacy database: %v", err)
+	}
+
+	store, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatalf("Open(legacy database) error = %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close migrated database: %v", err)
+		}
+	})
+	message, err := store.GetMessage(context.Background(), "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+	if err != nil {
+		t.Fatalf("GetMessage(migrated) error = %v", err)
+	}
+	if message.Envelope.Track != framing.TrackPrivateRelay {
+		t.Fatalf("migrated message track = %q, want %q", message.Envelope.Track, framing.TrackPrivateRelay)
+	}
+	item, err := store.GetOutboxItem(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("GetOutboxItem(migrated) error = %v", err)
+	}
+	if item.Track != framing.TrackPrivateRelay || string(item.Payload) != "queued ciphertext" {
+		t.Fatalf("migrated outbox item = %+v", item)
+	}
+	if _, err := store.db.Exec(
+		`INSERT INTO outbox_queue (msg_id, track, payload, next_retry_at, status, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?)`,
+		"cccccccc-cccc-4ccc-8ccc-cccccccccccc", "g2g_anon", []byte("legacy"), now, string(OutboxQueued), now,
+	); err == nil {
+		t.Fatal("new schema accepted legacy g2g_anon track")
 	}
 }
 

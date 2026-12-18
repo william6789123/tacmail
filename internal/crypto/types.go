@@ -20,6 +20,7 @@ const (
 var (
 	ErrDowngradeRejected  = errors.New("crypto: downgrade rejected")
 	ErrTamperedContent    = errors.New("crypto: tampered content")
+	ErrNotRecipient       = errors.New("crypto: packet is not addressed to this recipient")
 	ErrPlaintextRejected  = errors.New("crypto: plaintext input rejected")
 	ErrUnknownSuite       = errors.New("crypto: unknown cipher suite")
 	ErrProviderMismatch   = errors.New("crypto: provider does not match cipher suite")
@@ -64,6 +65,22 @@ type BroadcastSignature struct {
 	MLDSASignature    []byte
 }
 
+type G2GSignature struct {
+	CipherSuiteID     CipherSuiteID
+	SignerFingerprint Fingerprint
+	PKCS7Signature    []byte
+	Ed25519Signature  []byte
+	MLDSASignature    []byte
+}
+
+type G2GSigner interface {
+	SignG2G([]byte) (G2GSignature, error)
+}
+
+type G2GVerifier interface {
+	VerifyG2G([]byte, G2GSignature) error
+}
+
 type CryptoProvider interface {
 	CipherSuite() CipherSuiteID
 	SealG2G(recipient Fingerprint, plaintext []byte) ([]byte, error)
@@ -104,6 +121,11 @@ func SelectProvider(
 		return nil, ErrProviderMismatch
 	}
 	return provider, nil
+}
+
+// PacketSuite reads and policy-checks the cryptographic suite code.
+func PacketSuite(packet []byte, policy Policy) (CipherSuiteID, error) {
+	return readPacketSuite(packet, policy)
 }
 
 type ClassicalIdentity struct {

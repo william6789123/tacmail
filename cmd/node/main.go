@@ -48,5 +48,26 @@ func run() error {
 		return err
 	}
 	log.Print("local interface listening on http://127.0.0.1:8080")
-	return ui.ListenAndServe("127.0.0.1:8080")
+	serviceContext, stopServices := context.WithCancel(context.Background())
+	defer stopServices()
+
+	cleanupErrors := make(chan error, 1)
+	go func() {
+		cleanupErrors <- store.RunDeadDropCleanup(serviceContext, time.Minute)
+	}()
+	serverErrors := make(chan error, 1)
+	go func() {
+		serverErrors <- ui.ListenAndServe("127.0.0.1:8080")
+	}()
+
+	select {
+	case serverErr := <-serverErrors:
+		stopServices()
+		return errors.Join(serverErr, <-cleanupErrors)
+	case cleanupErr := <-cleanupErrors:
+		if cleanupErr == nil {
+			return errors.New("dead drop cleanup worker stopped unexpectedly")
+		}
+		return cleanupErr
+	}
 }

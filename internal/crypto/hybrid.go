@@ -11,7 +11,10 @@ import (
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
 
-const hybridBroadcastDomain = "resil/v2/broadcast\x00"
+const (
+	hybridBroadcastDomain = "resil/v2/broadcast\x00"
+	hybridG2GDomain       = "resil/v2/private-relay\x00"
+)
 
 type HybridProvider struct {
 	keyPair  *HybridKeyPair
@@ -82,6 +85,95 @@ func (p *HybridProvider) OpenG2G(packet []byte) ([]byte, error) {
 		return nil, err
 	}
 	return openHybridPacket(p.keyPair, packet, header)
+}
+
+func (p *HybridProvider) SignG2G(message []byte) (G2GSignature, error) {
+	if err := validateBroadcastMessage(message); err != nil {
+		return G2GSignature{}, err
+	}
+	if err := p.policy.ValidateSuite(p.CipherSuite()); err != nil {
+		return G2GSignature{}, err
+	}
+	if err := p.keyPair.validate(); err != nil {
+		return G2GSignature{}, err
+	}
+	if err := validateClassicalIdentity(p.identity, p.trust.offlinePKI()); err != nil {
+		return G2GSignature{}, err
+	}
+	classicalSignature, err := signPKCS7(classicalSignedEntity(message), p.identity)
+	if err != nil {
+		return G2GSignature{}, err
+	}
+	digest := hybridG2GDigest(message)
+	ed25519Signature := ed25519.Sign(p.keyPair.ed25519Private, digest[:])
+	mldsaSignature := make([]byte, mldsa65.SignatureSize)
+	if err := mldsa65.SignTo(
+		p.keyPair.mldsaPrivate,
+		digest[:],
+		[]byte(hybridG2GDomain),
+		true,
+		mldsaSignature,
+	); err != nil {
+		return G2GSignature{}, fmt.Errorf("sign ML-DSA-65 private relay message: %w", err)
+	}
+	return G2GSignature{
+		CipherSuiteID:     p.CipherSuite(),
+		SignerFingerprint: p.keyPair.Public.Fingerprint(),
+		PKCS7Signature:    classicalSignature,
+		Ed25519Signature:  ed25519Signature,
+		MLDSASignature:    mldsaSignature,
+	}, nil
+}
+
+func (p *HybridProvider) VerifyG2G(message []byte, signature G2GSignature) error {
+	if err := validateBroadcastMessage(message); err != nil {
+		return err
+	}
+	if err := p.policy.ValidateSuite(signature.CipherSuiteID); err != nil {
+		return err
+	}
+	if signature.CipherSuiteID != p.CipherSuite() {
+		return ErrProviderMismatch
+	}
+	classicalSigner, err := verifyPKCS7(
+		classicalSignedEntity(message),
+		signature.PKCS7Signature,
+		p.trust.offlinePKI(),
+	)
+	if err != nil {
+		return err
+	}
+	key, _, expectedCertificateFingerprint, ok := p.trust.LookupHybridKey(signature.SignerFingerprint)
+	if !ok {
+		return ErrUnknownKey
+	}
+	classicalFingerprint, err := CertificateFingerprint(classicalSigner)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(classicalFingerprint[:], expectedCertificateFingerprint[:]) {
+		return fmt.Errorf("%w: classical and hybrid signer identities differ", ErrTamperedContent)
+	}
+	if len(signature.Ed25519Signature) != ed25519.SignatureSize ||
+		len(signature.MLDSASignature) != mldsa65.SignatureSize {
+		return ErrTamperedContent
+	}
+	digest := hybridG2GDigest(message)
+	ed25519Valid := ed25519.Verify(key.Ed25519, digest[:], signature.Ed25519Signature)
+	var mldsaPublicKey mldsa65.PublicKey
+	if err := mldsaPublicKey.UnmarshalBinary(key.MLDSA); err != nil {
+		return ErrUnknownKey
+	}
+	mldsaValid := mldsa65.Verify(
+		&mldsaPublicKey,
+		digest[:],
+		[]byte(hybridG2GDomain),
+		signature.MLDSASignature,
+	)
+	if !ed25519Valid || !mldsaValid {
+		return ErrTamperedContent
+	}
+	return nil
 }
 
 func (p *HybridProvider) SignBroadcast(message []byte) (BroadcastSignature, error) {
@@ -174,6 +266,15 @@ func (p *HybridProvider) VerifyBroadcast(message []byte, signature BroadcastSign
 		return ErrTamperedContent
 	}
 	return nil
+}
+
+func hybridG2GDigest(message []byte) [sha256.Size]byte {
+	hash := sha256.New()
+	_, _ = hash.Write([]byte(hybridG2GDomain))
+	_, _ = hash.Write(message)
+	var digest [sha256.Size]byte
+	copy(digest[:], hash.Sum(nil))
+	return digest
 }
 
 func hybridBroadcastDigest(message []byte) [sha256.Size]byte {

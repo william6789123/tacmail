@@ -37,6 +37,7 @@ type BroadcastSMTPConfig struct {
 	TLSMode         TLSMode
 	TLSConfig       *tls.Config
 	ClientName      string
+	LocalAddr       string
 	From            string
 	Recipient       string
 	Subject         string
@@ -61,6 +62,9 @@ func NewBroadcastSender(config BroadcastSMTPConfig, provider cryptocore.CryptoPr
 	if provider == nil {
 		return nil, errors.New("transport: crypto provider is required")
 	}
+	if strings.ContainsAny(config.RelayAddress, "\r\n") {
+		return nil, errors.New("transport: invalid relay address")
+	}
 	_, port, err := net.SplitHostPort(config.RelayAddress)
 	if err != nil {
 		return nil, fmt.Errorf("transport: invalid relay address: %w", err)
@@ -77,6 +81,9 @@ func NewBroadcastSender(config BroadcastSMTPConfig, provider cryptocore.CryptoPr
 	}
 	if config.TLSConfig != nil && config.TLSConfig.InsecureSkipVerify {
 		return nil, errors.New("transport: TLS certificate verification cannot be disabled")
+	}
+	if config.LocalAddr != "" && net.ParseIP(config.LocalAddr) == nil {
+		return nil, errors.New("transport: local address must be an IP address")
 	}
 	if config.DKIMSigner == nil || config.DKIMDomain == "" || config.DKIMSelector == "" {
 		return nil, errors.New("transport: DKIM domain, selector, and signer are required")
@@ -219,6 +226,9 @@ func (s *BroadcastSender) Send(
 	}
 
 	dialer := &net.Dialer{Timeout: s.config.DialTimeout}
+	if s.config.LocalAddr != "" {
+		dialer.LocalAddr = &net.TCPAddr{IP: net.ParseIP(s.config.LocalAddr)}
+	}
 	var conn net.Conn
 	if s.config.TLSMode == TLSImplicit {
 		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsConfig}

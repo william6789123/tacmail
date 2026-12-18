@@ -160,7 +160,7 @@ func (s *broadcastSession) Data(reader io.Reader) error {
 		}
 		return s.quarantine(raw, fmt.Errorf("decode trailing envelope data: %w", err))
 	}
-	if envelope.Track == framing.TrackG2GAnon {
+	if envelope.Track == framing.TrackPrivateRelay {
 		return smtpError(550, "Unsupported message track")
 	}
 	err = s.processor.ProcessBroadcast(context.Background(), envelope, signature, raw)
