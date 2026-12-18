@@ -8,15 +8,12 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/textproto"
 	"strconv"
 	"strings"
 	"time"
 
-	sasl "github.com/emersion/go-sasl"
-	smtp "github.com/emersion/go-smtp"
 	"github.com/william6789123/tacmail/internal/relay"
 )
 
@@ -100,86 +97,18 @@ func (s *PrivateRelaySMTPSender) SendPrivateRelay(ctx context.Context, packet []
 	if err != nil {
 		return err
 	}
-	host, _, err := net.SplitHostPort(s.config.RelayAddress)
-	if err != nil {
-		return fmt.Errorf("transport: parse private relay address: %w", err)
-	}
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
-	if s.config.TLSConfig != nil {
-		tlsConfig = s.config.TLSConfig.Clone()
-		if tlsConfig.MinVersion < tls.VersionTLS12 {
-			tlsConfig.MinVersion = tls.VersionTLS12
-		}
-	}
-	if tlsConfig.ServerName == "" {
-		tlsConfig.ServerName = host
-	}
-	dialer := &net.Dialer{Timeout: s.config.DialTimeout}
-	if s.config.LocalAddr != "" {
-		dialer.LocalAddr = &net.TCPAddr{IP: net.ParseIP(s.config.LocalAddr)}
-	}
-	var conn net.Conn
-	if s.config.TLSMode == TLSImplicit {
-		conn, err = (&tls.Dialer{NetDialer: dialer, Config: tlsConfig}).DialContext(
-			ctx,
-			"tcp",
-			s.config.RelayAddress,
-		)
-	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", s.config.RelayAddress)
-	}
-	if err != nil {
-		return fmt.Errorf("transport: connect to configured private relay: %w", err)
-	}
-	conn = &boundedDeadlineConn{Conn: conn, timeout: s.config.WriteTimeout}
-	stopClose := context.AfterFunc(ctx, func() {
-		_ = conn.Close()
-	})
-	defer stopClose()
-	defer conn.Close()
-
-	var client *smtp.Client
-	if s.config.TLSMode == TLSStartTLS {
-		client, err = smtp.NewClientStartTLS(conn, tlsConfig)
-		if err != nil {
-			return fmt.Errorf("transport: private relay STARTTLS: %w", err)
-		}
-	} else {
-		client = smtp.NewClient(conn)
-	}
-	client.CommandTimeout = s.config.WriteTimeout
-	client.SubmissionTimeout = s.config.WriteTimeout
-	defer client.Close()
-	if err := client.Hello(s.config.ClientName); err != nil {
-		return fmt.Errorf("transport: private relay SMTP greeting: %w", err)
-	}
-	if s.config.Username != "" {
-		if err := client.Auth(sasl.NewPlainClient("", s.config.Username, s.config.Password)); err != nil {
-			return fmt.Errorf("transport: private relay SMTP authentication failed: %w", err)
-		}
-	}
 	recipient, _ := parseMailbox(s.config.Recipient)
-	if err := client.Mail(fromAddress, nil); err != nil {
-		return fmt.Errorf("transport: private relay SMTP MAIL FROM: %w", err)
-	}
-	if err := client.Rcpt(recipient.Address, nil); err != nil {
-		return fmt.Errorf("transport: private relay SMTP RCPT TO: %w", err)
-	}
-	writer, err := client.Data()
-	if err != nil {
-		return fmt.Errorf("transport: private relay SMTP DATA: %w", err)
-	}
-	if _, err := io.Copy(writer, bytes.NewReader(message)); err != nil {
-		_ = writer.Close()
-		return fmt.Errorf("transport: write private relay packet: %w", err)
-	}
-	if err := writer.Close(); err != nil {
-		return fmt.Errorf("transport: finish private relay SMTP message: %w", err)
-	}
-	if err := client.Quit(); err != nil {
-		return fmt.Errorf("transport: close private relay SMTP session: %w", err)
-	}
-	return nil
+	return sendSMTPMessage(ctx, smtpDeliveryConfig{
+		RelayAddress: s.config.RelayAddress,
+		TLSMode:      s.config.TLSMode,
+		TLSConfig:    s.config.TLSConfig,
+		ClientName:   s.config.ClientName,
+		LocalAddr:    s.config.LocalAddr,
+		Username:     s.config.Username,
+		Password:     s.config.Password,
+		DialTimeout:  s.config.DialTimeout,
+		WriteTimeout: s.config.WriteTimeout,
+	}, fromAddress, recipient.Address, message)
 }
 
 func (s *PrivateRelaySMTPSender) BuildMessage(packet []byte) ([]byte, string, error) {
