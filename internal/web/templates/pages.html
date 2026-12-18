@@ -1,0 +1,130 @@
+{{define "login"}}
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>{{.Title}} · TACMAIL</title>
+    <link rel="stylesheet" href="/static/app.css">
+    <script defer src="/static/app.js"></script>
+  </head>
+  <body class="login-page">
+    <main class="login-card">
+      <a class="brand" href="/login">TACMAIL</a>
+      <p class="eyebrow">僅限本機使用</p>
+      <h1>登入本機介面</h1>
+      <p>此介面只監聽本機回環位址。請勿在共用或不受信任的裝置輸入 PIN。</p>
+      {{if .Error}}<p class="notice notice-error" role="alert">{{.Error}}</p>{{end}}
+      <form method="post" action="/login">
+        <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+        <label for="pin">本機 PIN</label>
+        <input id="pin" name="pin" type="password" inputmode="numeric" pattern="[0-9]{6,12}" minlength="6" maxlength="12" autocomplete="current-password" required>
+        <button class="button button-primary" type="submit">登入</button>
+      </form>
+    </main>
+  </body>
+</html>
+{{end}}
+
+{{define "shell-start"}}
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>{{.Title}} · TACMAIL 本機介面</title>
+    <link rel="stylesheet" href="/static/app.css">
+    <script defer src="/static/app.js"></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/broadcasts">TACMAIL <span>本機介面</span></a>
+      <form method="post" action="/logout">
+        <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+        <button class="button button-quiet" type="submit">登出</button>
+      </form>
+    </header>
+    <div class="app-layout">
+      <nav class="sidebar" aria-label="主要導覽">
+        <a href="/broadcasts" {{if eq .Active "broadcasts"}}aria-current="page"{{end}}>官方政策公告</a>
+        <a href="/g2g" {{if eq .Active "g2g"}}aria-current="page"{{end}}>政府匿名通聯</a>
+        <a href="/status" {{if eq .Active "status"}}aria-current="page"{{end}}>通道與隔離區</a>
+      </nav>
+      <main class="content">
+        <p class="eyebrow">TACMAIL · 研究原型</p>
+        <h1>{{.Title}}</h1>
+{{end}}
+
+{{define "shell-end"}}
+      </main>
+    </div>
+    <footer class="footer">僅供本機原型操作；不適用於機密或個人資料。</footer>
+  </body>
+</html>
+{{end}}
+
+{{define "broadcasts"}}
+{{template "shell-start" .}}
+<p class="intro">僅顯示已通過本機驗證並寫入的公開公告。</p>
+{{if not .Announcements}}
+  <section class="empty-state"><h2>目前沒有公告</h2><p>通過簽章與信封驗證的公開公告會顯示於此。</p></section>
+{{else}}
+  <div class="announcement-list">
+  {{range .Announcements}}
+    {{if .Inactive}}
+      <details class="announcement announcement-inactive">
+        <summary><span class="badge badge-muted">{{.Status}}</span><time>{{.CreatedAt}}</time></summary>
+        <p class="announcement-body">{{.Body}}</p>
+      </details>
+    {{else}}
+      <article class="announcement">
+        <div class="announcement-heading"><span class="badge badge-verified">✓ 官方已驗證</span><time>{{.CreatedAt}}</time></div>
+        <p class="announcement-body">{{.Body}}</p>
+      </article>
+    {{end}}
+  {{end}}
+  </div>
+{{end}}
+{{template "shell-end" .}}
+{{end}}
+
+{{define "g2g"}}
+{{template "shell-start" .}}
+<section class="notice notice-warning">
+  <h2>此功能尚未啟用</h2>
+  <p>目前版本沒有可用的匿名路由、投遞箱或 G2G 傳送流程。此頁不會接受、排隊或保存訊息。</p>
+</section>
+<section class="protection-card">
+  <span class="status-dot status-offline" aria-hidden="true"></span>
+  <div><h2>匿名通聯保護未提供</h2><p>本原型不應用於傳送機密或個人資料。</p></div>
+</section>
+{{template "shell-end" .}}
+{{end}}
+
+{{define "status"}}
+{{template "shell-start" .}}
+<p class="intro">僅顯示本機資料庫的彙總數量；不顯示隔離內容、訊息內容或收發者資訊。</p>
+<section class="status-grid" aria-label="本機狀態">
+  <article class="status-card">
+    <span class="status-dot status-offline" aria-hidden="true"></span>
+    <h2>電信通道</h2><p>未連接</p>
+  </article>
+  <article class="status-card">
+    <span class="status-dot status-offline" aria-hidden="true"></span>
+    <h2>衛星通道</h2><p>未連接</p>
+  </article>
+  <article class="status-card">
+    <h2>掩護流量</h2><p>未提供</p>
+  </article>
+  <article class="status-card">
+    <h2>待處理項目</h2><p class="metric">{{.QueueCount}}</p>
+  </article>
+  <article class="status-card">
+    <h2>隔離項目</h2><p class="metric">{{.QuarantineCount}}</p>
+    <p>可疑原始內容不會在此頁呈現。</p>
+  </article>
+</section>
+{{template "shell-end" .}}
+{{end}}

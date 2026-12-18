@@ -74,6 +74,18 @@ func (s *Store) ListQuarantine(ctx context.Context, limit int) ([]QuarantineReco
 	return records, nil
 }
 
+func (s *Store) CountQuarantine(ctx context.Context) (int, error) {
+	db, err := s.database()
+	if err != nil {
+		return 0, err
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM quarantine").Scan(&count); err != nil {
+		return 0, fmt.Errorf("count quarantined inputs: %w", err)
+	}
+	return count, nil
+}
+
 func (s *Store) DeleteQuarantine(ctx context.Context, id int64) error {
 	db, err := s.database()
 	if err != nil {

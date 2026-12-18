@@ -202,6 +202,38 @@ func (s *Store) ListMessages(ctx context.Context, limit int) ([]Message, error) 
 	return messages, nil
 }
 
+func (s *Store) ListBroadcasts(ctx context.Context, limit int) ([]Message, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("broadcast limit must be positive")
+	}
+	db, err := s.database()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT msg_id, thread_id, track, cipher_suite_id, seq, created_at, expires_at,
+		        supersedes, superseded_by, sender_id, body
+		 FROM messages WHERE track = ? ORDER BY created_at DESC, msg_id DESC LIMIT ?`,
+		string(framing.TrackPublicBroadcast), limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list public broadcasts: %w", err)
+	}
+	defer rows.Close()
+	messages := make([]Message, 0)
+	for rows.Next() {
+		message, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		messages = append(messages, message)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read public broadcasts: %w", err)
+	}
+	return messages, nil
+}
+
 func (s *Store) HasSeenMessage(ctx context.Context, msgID framing.UUID) (bool, error) {
 	db, err := s.database()
 	if err != nil {

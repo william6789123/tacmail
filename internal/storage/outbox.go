@@ -115,6 +115,18 @@ func (s *Store) ListOutbox(ctx context.Context, limit int) ([]OutboxItem, error)
 	return items, nil
 }
 
+func (s *Store) CountOutbox(ctx context.Context) (int, error) {
+	db, err := s.database()
+	if err != nil {
+		return 0, err
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM outbox_queue").Scan(&count); err != nil {
+		return 0, fmt.Errorf("count queued messages: %w", err)
+	}
+	return count, nil
+}
+
 func (s *Store) UpdateOutbox(
 	ctx context.Context,
 	id int64,
