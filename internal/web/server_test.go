@@ -163,6 +163,27 @@ func TestLoginAcceptsOpaqueOriginOnlyForSameOriginNavigation(t *testing.T) {
 	}
 }
 
+func TestLogoutInvalidatesTheAuthenticatedSession(t *testing.T) {
+	ui, _ := newTestServer(t)
+	cookie := login(t, ui)
+	page := serve(t, ui, http.MethodGet, "/g2g", "", cookie, "")
+	form := url.Values{"csrf": {extractCSRF(t, page.Body.String())}}
+	response := serve(t, ui, http.MethodPost, "/logout", form.Encode(), cookie, "application/x-www-form-urlencoded")
+	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/login" {
+		t.Fatalf("POST /logout = %d, Location %q; want redirect to /login",
+			response.Code, response.Header().Get("Location"))
+	}
+	clearedCookies := response.Result().Cookies()
+	if len(clearedCookies) != 1 || clearedCookies[0].MaxAge >= 0 || !clearedCookies[0].Secure {
+		t.Fatal("logout did not expire the secure session cookie")
+	}
+	protected := serve(t, ui, http.MethodGet, "/status", "", cookie, "")
+	if protected.Code != http.StatusSeeOther || protected.Header().Get("Location") != "/login" {
+		t.Fatalf("GET /status after logout = %d, Location %q; want redirect to /login",
+			protected.Code, protected.Header().Get("Location"))
+	}
+}
+
 func newTestServer(t *testing.T) (*Server, *storage.Store) {
 	t.Helper()
 	store, err := storage.Open(context.Background(), ":memory:")
@@ -201,7 +222,12 @@ func login(t *testing.T, ui *Server) *http.Cookie {
 	if len(authenticatedCookies) != 1 {
 		t.Fatalf("successful login returned %d cookies, want 1", len(authenticatedCookies))
 	}
-	return authenticatedCookies[0]
+	authenticatedCookie := authenticatedCookies[0]
+	if !authenticatedCookie.HttpOnly || !authenticatedCookie.Secure ||
+		authenticatedCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatal("session cookie is missing HttpOnly, Secure, or SameSite=Strict protection")
+	}
+	return authenticatedCookie
 }
 
 func serve(t *testing.T, ui *Server, method, path, body string, cookie *http.Cookie, contentType string) *httptest.ResponseRecorder {

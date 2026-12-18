@@ -265,6 +265,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   true,
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	})
@@ -420,6 +421,7 @@ func (s *Server) createSession(authenticated bool) (session, *http.Cookie, error
 		Value:    sessionID,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   true,
 		SameSite: http.SameSiteStrictMode,
 		Expires:  current.expiresAt,
 	}, nil
