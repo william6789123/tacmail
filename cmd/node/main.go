@@ -73,6 +73,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	// #nosec G304 G703 -- this encrypted bundle path is selected by the local operator, not remote input.
 	if encrypted, readErr := os.ReadFile(bundlePath); readErr == nil {
 		if _, err := log.Writer().Write([]byte("Enter identity bundle PIN: ")); err != nil {
 			return err
