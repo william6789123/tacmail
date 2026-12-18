@@ -29,7 +29,23 @@ The node starts a PIN-protected interface on `http://127.0.0.1:8080`. Set
 The optional `TACMAIL_DB_DSN` setting defaults to `file:tacmail.db`.
 The interface shows stored, verified public broadcasts and aggregate local
 queue/quarantine counts. G2G sending, Mixnet routing, and cover traffic are not
-implemented; the UI explicitly marks those functions unavailable.
+implemented; the UI explicitly marks those functions unavailable. The optional
+`TACMAIL_BUNDLE_PATH` setting defaults to `tacmail.resil`; an authenticated
+local page can validate and store an encrypted `.resil` package with mode 0600.
+Package import does not hot-reload identity or activate G2G services.
+
+Headquarters can create an encrypted package with:
+
+```sh
+go run ./cmd/provision create --node-id gov-01 --cert user.crt --key user.key \
+  --ca ca_chain.pem --crl offline_crls.pem --trust-store peers.json \
+  --mixnet mixnodes.json --uplinks uplinks.json --min-suite v2-hybrid-pqc \
+  --out gov-01.resil
+```
+
+The CLI reads its 6-12 digit package PIN without terminal echo, validates the
+offline certificate chain and CRLs before encrypting, and refuses to overwrite
+an existing output file.
 
 ## Project information site
 

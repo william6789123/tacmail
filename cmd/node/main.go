@@ -26,6 +26,10 @@ func run() error {
 	if dsn == "" {
 		dsn = "file:tacmail.db"
 	}
+	bundlePath := os.Getenv("TACMAIL_BUNDLE_PATH")
+	if bundlePath == "" {
+		bundlePath = "tacmail.resil"
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -39,7 +43,7 @@ func run() error {
 		}
 	}()
 
-	ui, err := web.New(web.Config{PIN: pin, Store: store})
+	ui, err := web.New(web.Config{PIN: pin, Store: store, ProvisioningPath: bundlePath})
 	if err != nil {
 		return err
 	}

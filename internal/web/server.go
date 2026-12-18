@@ -11,17 +11,20 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 
+	"github.com/william6789123/tacmail/internal/provisioning"
 	"github.com/william6789123/tacmail/internal/storage"
 )
 
@@ -29,6 +32,7 @@ const (
 	sessionCookieName = "tacmail_session"
 	pinIterations     = 310_000
 	sessionMaxAge     = 8 * time.Hour
+	loginLockDuration = 5 * time.Minute
 	messageLimit      = 500
 )
 
@@ -49,18 +53,20 @@ type DashboardStore interface {
 }
 
 type Config struct {
-	PIN        string
-	Store      DashboardStore
-	SessionTTL time.Duration
+	PIN              string
+	Store            DashboardStore
+	SessionTTL       time.Duration
+	ProvisioningPath string
 }
 
 type Server struct {
-	store      DashboardStore
-	pinSalt    []byte
-	pinDigest  []byte
-	sessionTTL time.Duration
-	templates  *template.Template
-	static     http.Handler
+	store            DashboardStore
+	provisioningPath string
+	pinSalt          []byte
+	pinDigest        []byte
+	sessionTTL       time.Duration
+	templates        *template.Template
+	static           http.Handler
 
 	mu                sync.Mutex
 	sessions          map[string]session
@@ -82,6 +88,8 @@ type pageData struct {
 	Announcements   []announcement
 	QueueCount      int
 	QuarantineCount int
+	SetupComplete   bool
+	SetupEnabled    bool
 }
 
 type announcement struct {
@@ -120,13 +128,14 @@ func New(config Config) (*Server, error) {
 	}
 
 	return &Server{
-		store:      config.Store,
-		pinSalt:    salt,
-		pinDigest:  digest,
-		sessionTTL: config.SessionTTL,
-		templates:  parsedTemplates,
-		static:     http.StripPrefix("/static/", http.FileServer(http.FS(staticFiles))),
-		sessions:   make(map[string]session),
+		store:            config.Store,
+		provisioningPath: config.ProvisioningPath,
+		pinSalt:          salt,
+		pinDigest:        digest,
+		sessionTTL:       config.SessionTTL,
+		templates:        parsedTemplates,
+		static:           http.StripPrefix("/static/", http.FileServer(http.FS(staticFiles))),
+		sessions:         make(map[string]session),
 	}, nil
 }
 
@@ -156,6 +165,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.rejectG2GSend(w, r)
 	case "/status":
 		s.status(w, r)
+	case "/setup":
+		s.setup(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -223,7 +234,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 			message := "PIN 不正確。"
 			if blocked {
 				status = http.StatusTooManyRequests
-				message = "登入暫時受限，請稍後重試。"
+				message = "PIN 錯誤次數過多，登入已鎖定 5 分鐘。"
 			}
 			s.renderStatus(w, "login", pageData{Title: "本機登入", Error: message, CSRFToken: current.csrfToken}, status)
 			return
@@ -236,7 +247,11 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.SetCookie(w, cookie)
-		http.Redirect(w, r, "/broadcasts", http.StatusSeeOther)
+		destination := "/broadcasts"
+		if s.provisioningPath != "" && !s.bundleExists() {
+			destination = "/setup"
+		}
+		http.Redirect(w, r, destination, http.StatusSeeOther)
 	default:
 		methodNotAllowed(w, http.MethodGet, http.MethodPost)
 	}
@@ -378,6 +393,83 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
+	if s.provisioningPath == "" {
+		http.NotFound(w, r)
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		current, ok := s.requireSession(w, r)
+		if !ok {
+			return
+		}
+		s.render(w, "setup", pageData{
+			Title:         "首次啟用",
+			Active:        "setup",
+			CSRFToken:     current.csrfToken,
+			SetupComplete: s.bundleExists(),
+		})
+	case http.MethodPost:
+		current, ok := s.requireSession(w, r)
+		if !ok {
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 21<<20)
+		if err := r.ParseMultipartForm(1 << 20); err != nil {
+			http.Error(w, "上傳資料無效或超過大小限制。", http.StatusBadRequest)
+			return
+		}
+		if r.MultipartForm != nil {
+			defer r.MultipartForm.RemoveAll()
+		}
+		if !s.validCSRF(r, current) || !sameOrigin(r) {
+			http.Error(w, "匯入請求已拒絕。", http.StatusForbidden)
+			return
+		}
+		if s.bundleExists() {
+			http.Error(w, "本機已存在身分包；不允許覆寫。", http.StatusConflict)
+			return
+		}
+		file, _, err := r.FormFile("bundle")
+		if err != nil {
+			http.Error(w, "請選擇 .resil 身分包。", http.StatusBadRequest)
+			return
+		}
+		defer file.Close()
+		encrypted, err := io.ReadAll(io.LimitReader(file, (20<<20)+1))
+		if err != nil {
+			s.internalError(w, "read uploaded identity bundle", err)
+			return
+		}
+		if len(encrypted) > 20<<20 {
+			http.Error(w, "身分包超過大小限制。", http.StatusRequestEntityTooLarge)
+			return
+		}
+		pin := []byte(r.FormValue("pin"))
+		if err := provisioning.ImportBundleFile(s.provisioningPath, encrypted, pin); err != nil {
+			http.Error(w, "身分包驗證失敗或無法安全儲存。檔案未匯入。", http.StatusBadRequest)
+			return
+		}
+		s.render(w, "setup", pageData{
+			Title:         "首次啟用",
+			Active:        "setup",
+			CSRFToken:     current.csrfToken,
+			SetupComplete: true,
+		})
+	default:
+		methodNotAllowed(w, http.MethodGet, http.MethodPost)
+	}
+}
+
+func (s *Server) bundleExists() bool {
+	if s.provisioningPath == "" {
+		return false
+	}
+	info, err := os.Lstat(s.provisioningPath)
+	return err == nil && info.Mode().IsRegular()
+}
+
 func (s *Server) requireSession(w http.ResponseWriter, r *http.Request) (session, bool) {
 	current, ok := s.getSession(r)
 	if !ok || !current.authenticated {
@@ -488,7 +580,7 @@ func (s *Server) recordFailedLogin() bool {
 		return false
 	}
 	s.failedLoginCount = 0
-	s.loginBlockedUntil = time.Now().Add(30 * time.Second)
+	s.loginBlockedUntil = time.Now().Add(loginLockDuration)
 	return true
 }
 
@@ -504,6 +596,7 @@ func (s *Server) render(w http.ResponseWriter, name string, data pageData) {
 }
 
 func (s *Server) renderStatus(w http.ResponseWriter, name string, data pageData, status int) {
+	data.SetupEnabled = s.provisioningPath != ""
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)

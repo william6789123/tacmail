@@ -165,6 +165,10 @@ time { color: #68768b; font-size: .86rem; }
 .login-card .brand { display: inline-block; color: #155d98; }
 .login-card h1 { margin-top: 16px; }
 .login-card form { display: grid; gap: 12px; margin-top: 22px; }
+.bundle-form { display: grid; max-width: 560px; gap: 12px; margin-top: 22px; }
+.bundle-form label { margin-top: 8px; font-weight: 650; }
+.bundle-form input { width: 100%; border: 1px solid #bdc8d8; border-radius: 8px; padding: 10px; font: inherit; background: #fff; }
+.bundle-form .button { justify-self: start; margin-top: 10px; }
 .login-card label { font-weight: 650; }
 .login-card input[type="password"] { width: 100%; border: 1px solid #bdc8d8; border-radius: 8px; padding: 12px; font: inherit; }
 .login-card .button { margin-top: 8px; }
