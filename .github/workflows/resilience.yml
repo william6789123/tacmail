@@ -1,0 +1,23 @@
+name: Public Broadcast Resilience
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  public-broadcast:
+    name: Degraded SMTP relay exercise
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Run Docker Compose exercise
+        run: docker compose -f tests/resilience/docker-compose.yml up --build --abort-on-container-exit --exit-code-from resilience
+
+      - name: Stop exercise containers
+        if: always()
+        run: docker compose -f tests/resilience/docker-compose.yml down --volumes
