@@ -172,7 +172,7 @@ func TestBroadcastMIMECanonicalizesLineEndings(t *testing.T) {
 	}
 }
 
-func TestHybridProviderSealOpenAndCompactHeader(t *testing.T) {
+func TestHybridProviderSealOpenAndHidesRecipientFingerprint(t *testing.T) {
 	fixture := newPKIFixture(t, time.Now())
 	trust, err := cryptocore.NewTrustStore(fixture.offline)
 	if err != nil {
@@ -210,8 +210,8 @@ func TestHybridProviderSealOpenAndCompactHeader(t *testing.T) {
 	if len(packet) > 1300 {
 		t.Fatalf("hybrid packet size = %d bytes, want at most 1300", len(packet))
 	}
-	if len(packet) < 68 || !bytes.Equal(packet[36:68], recipientFingerprint[:]) {
-		t.Fatal("packet header does not carry the 32-byte recipient key fingerprint")
+	if bytes.Contains(packet, recipientFingerprint[:]) {
+		t.Fatal("packet exposed the recipient fingerprint")
 	}
 	opened, err := recipient.OpenG2G(packet)
 	if err != nil {
@@ -223,8 +223,82 @@ func TestHybridProviderSealOpenAndCompactHeader(t *testing.T) {
 
 	tamperedPacket := append([]byte(nil), packet...)
 	tamperedPacket[len(tamperedPacket)-1] ^= 1
-	if _, err := recipient.OpenG2G(tamperedPacket); !errors.Is(err, cryptocore.ErrTamperedContent) {
-		t.Fatalf("OpenG2G(tampered) error = %v, want ErrTamperedContent", err)
+	if _, err := recipient.OpenG2G(tamperedPacket); !errors.Is(err, cryptocore.ErrNotRecipient) {
+		t.Fatalf("OpenG2G(tampered) error = %v, want ErrNotRecipient", err)
+	}
+	if _, err := sender.OpenG2G(packet); !errors.Is(err, cryptocore.ErrNotRecipient) {
+		t.Fatalf("OpenG2G(non-recipient) error = %v, want ErrNotRecipient", err)
+	}
+}
+
+func TestHybridG2GSignatureRequiresBothSignatures(t *testing.T) {
+	fixture := newPKIFixture(t, time.Now())
+	trust, err := cryptocore.NewTrustStore(fixture.offline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPair, err := testpki.GenerateHybridKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := trust.AddHybridKey(keyPair.Public, fixture.chain.LeafCertificate); err != nil {
+		t.Fatal(err)
+	}
+	provider, err := cryptocore.NewHybridProvider(
+		keyPair,
+		fixture.chain.ClassicalIdentity(),
+		trust,
+		cryptocore.Policy{RequireHybridPQC: true},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	message := []byte(`{"track":"private_relay","body":"ciphertext"}`)
+	signature, err := provider.SignG2G(message)
+	if err != nil {
+		t.Fatalf("SignG2G() error = %v", err)
+	}
+	if err := provider.VerifyG2G(message, signature); err != nil {
+		t.Fatalf("VerifyG2G() error = %v", err)
+	}
+	tests := []struct {
+		name   string
+		mutate func(*cryptocore.G2GSignature)
+	}{
+		{
+			name: "classical signature",
+			mutate: func(signature *cryptocore.G2GSignature) {
+				signature.PKCS7Signature = append([]byte(nil), signature.PKCS7Signature...)
+				signature.PKCS7Signature[len(signature.PKCS7Signature)-1] ^= 1
+			},
+		},
+		{
+			name: "Ed25519 signature",
+			mutate: func(signature *cryptocore.G2GSignature) {
+				signature.Ed25519Signature = append([]byte(nil), signature.Ed25519Signature...)
+				signature.Ed25519Signature[0] ^= 1
+			},
+		},
+		{
+			name: "ML-DSA signature",
+			mutate: func(signature *cryptocore.G2GSignature) {
+				signature.MLDSASignature = append([]byte(nil), signature.MLDSASignature...)
+				signature.MLDSASignature[0] ^= 1
+			},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			tampered := signature
+			test.mutate(&tampered)
+			if err := provider.VerifyG2G(message, tampered); !errors.Is(err, cryptocore.ErrTamperedContent) {
+				t.Fatalf("VerifyG2G() error = %v, want ErrTamperedContent", err)
+			}
+		})
+	}
+	if err := provider.VerifyG2G(append(message, '!'), signature); !errors.Is(err, cryptocore.ErrTamperedContent) {
+		t.Fatalf("VerifyG2G(modified message) error = %v, want ErrTamperedContent", err)
 	}
 }
 

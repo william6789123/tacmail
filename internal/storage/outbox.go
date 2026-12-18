@@ -221,7 +221,7 @@ func scanOutboxItem(row rowScanner) (OutboxItem, error) {
 }
 
 func validTrack(track framing.Track) bool {
-	return track == framing.TrackG2GAnon || track == framing.TrackPublicBroadcast
+	return track == framing.TrackPrivateRelay || track == framing.TrackPublicBroadcast
 }
 
 func validOutboxStatus(status OutboxStatus) bool {

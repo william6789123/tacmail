@@ -12,7 +12,7 @@ func validEnvelope() Envelope {
 	return Envelope{
 		MsgID:         "123e4567-e89b-12d3-a456-426614174000",
 		ThreadID:      "thread-1",
-		Track:         TrackG2GAnon,
+		Track:         TrackPrivateRelay,
 		CipherSuiteID: CipherSuiteV2HybridPQC,
 		Seq:           1,
 		CreatedAt:     createdAt,
@@ -116,7 +116,8 @@ func TestUnmarshalRejectsInvalidInput(t *testing.T) {
 		{name: "invalid JSON", data: "{"},
 		{name: "unknown field", data: strings.TrimSuffix(string(validJSON), "}") + `,"unexpected":true}`},
 		{name: "multiple values", data: string(validJSON) + ` {}`},
-		{name: "invalid envelope", data: strings.Replace(string(validJSON), "g2g_anon", "invalid", 1)},
+		{name: "invalid envelope", data: strings.Replace(string(validJSON), "private_relay", "invalid", 1)},
+		{name: "legacy private track", data: strings.Replace(string(validJSON), "private_relay", "g2g_anon", 1)},
 		{name: "null body", data: strings.Replace(string(validJSON), `"Y2lwaGVydGV4dA=="`, "null", 1)},
 	}
 

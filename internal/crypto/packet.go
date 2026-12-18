@@ -20,11 +20,12 @@ const (
 	packetMagic             = "RSL"
 	suiteCodeV1             = byte(1)
 	suiteCodeV2             = byte(2)
+	suiteCodeV3             = byte(3)
 	hybridFingerprintSize   = 32
 	x25519PublicKeySize     = 32
 	mlkem768CiphertextSize  = 1088
 	aesGCMNonceSize         = 12
-	hybridPacketHeaderFixed = 4 + hybridFingerprintSize*2 + x25519PublicKeySize + 2 + aesGCMNonceSize
+	hybridPacketHeaderFixed = 4 + hybridFingerprintSize + x25519PublicKeySize + 2 + aesGCMNonceSize
 )
 
 func packetPrefix(suite CipherSuiteID) ([]byte, error) {
@@ -33,7 +34,7 @@ func packetPrefix(suite CipherSuiteID) ([]byte, error) {
 	case SuiteV1ClassicalSMIME:
 		code = suiteCodeV1
 	case SuiteV2HybridPQC:
-		code = suiteCodeV2
+		code = suiteCodeV3
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrUnknownSuite, suite)
 	}
@@ -48,7 +49,7 @@ func readPacketSuite(packet []byte, policy Policy) (CipherSuiteID, error) {
 	switch packet[3] {
 	case suiteCodeV1:
 		suite = SuiteV1ClassicalSMIME
-	case suiteCodeV2:
+	case suiteCodeV2, suiteCodeV3:
 		suite = SuiteV2HybridPQC
 	default:
 		if policy.RequireHybridPQC {
@@ -63,12 +64,11 @@ func readPacketSuite(packet []byte, policy Policy) (CipherSuiteID, error) {
 }
 
 type hybridPacketHeader struct {
-	senderFingerprint    Fingerprint
-	recipientFingerprint Fingerprint
-	ephemeralX25519      []byte
-	mlkemCiphertext      []byte
-	nonce                []byte
-	raw                  []byte
+	senderFingerprint Fingerprint
+	ephemeralX25519   []byte
+	mlkemCiphertext   []byte
+	nonce             []byte
+	raw               []byte
 }
 
 func sealHybridPacket(recipient HybridPublicKey, plaintext []byte) ([]byte, error) {
@@ -125,7 +125,6 @@ func sealHybridPacket(recipient HybridPublicKey, plaintext []byte) ([]byte, erro
 	header := make([]byte, 0, hybridPacketHeaderFixed+len(mlkemCiphertext))
 	header = append(header, prefix...)
 	header = append(header, senderFingerprint[:]...)
-	header = append(header, recipientFingerprint[:]...)
 	header = append(header, ephemeralPublic...)
 	var kemLength [2]byte
 	binary.BigEndian.PutUint16(kemLength[:], mlkem768CiphertextSize)
@@ -142,10 +141,6 @@ func sealHybridPacket(recipient HybridPublicKey, plaintext []byte) ([]byte, erro
 func openHybridPacket(keyPair *HybridKeyPair, packet []byte, header hybridPacketHeader) ([]byte, error) {
 	if err := keyPair.validate(); err != nil {
 		return nil, err
-	}
-	expectedRecipient := keyPair.Public.Fingerprint()
-	if subtle.ConstantTimeCompare(header.recipientFingerprint[:], expectedRecipient[:]) != 1 {
-		return nil, fmt.Errorf("%w: recipient fingerprint mismatch", ErrTamperedContent)
 	}
 	expectedSender := sha256.Sum256(header.ephemeralX25519)
 	if subtle.ConstantTimeCompare(header.senderFingerprint[:], expectedSender[:]) != 1 {
@@ -171,7 +166,7 @@ func openHybridPacket(keyPair *HybridKeyPair, packet []byte, header hybridPacket
 		sharedX25519,
 		sharedMLKEM,
 		header.senderFingerprint,
-		header.recipientFingerprint,
+		keyPair.Public.Fingerprint(),
 	)
 	if err != nil {
 		return nil, err
@@ -188,7 +183,7 @@ func openHybridPacket(keyPair *HybridKeyPair, packet []byte, header hybridPacket
 	}
 	plaintext, err := aead.Open(nil, header.nonce, packet[len(header.raw):], header.raw)
 	if err != nil {
-		return nil, ErrTamperedContent
+		return nil, ErrNotRecipient
 	}
 	return plaintext, nil
 }
@@ -199,15 +194,12 @@ func parseHybridPacket(packet []byte) (hybridPacketHeader, error) {
 	if len(packet) < minimum+16 {
 		return header, ErrTamperedContent
 	}
-	if string(packet[:3]) != packetMagic || packet[3] != suiteCodeV2 {
-		return header, ErrProviderMismatch
+	if string(packet[:3]) != packetMagic || packet[3] != suiteCodeV3 {
+		return header, ErrTamperedContent
 	}
 
 	reader := bytes.NewReader(packet[4:])
 	if _, err := io.ReadFull(reader, header.senderFingerprint[:]); err != nil {
-		return hybridPacketHeader{}, ErrTamperedContent
-	}
-	if _, err := io.ReadFull(reader, header.recipientFingerprint[:]); err != nil {
 		return hybridPacketHeader{}, ErrTamperedContent
 	}
 	header.ephemeralX25519 = make([]byte, x25519PublicKeySize)

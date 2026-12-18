@@ -202,6 +202,11 @@ func TestSenderRejectsPlaintextPortAndUnverifiedTLS(t *testing.T) {
 	if _, err := NewBroadcastSender(config, provider); err == nil {
 		t.Fatal("NewBroadcastSender() accepted disabled TLS certificate verification")
 	}
+	config = testSenderConfig("relay.example.test:587", TLSStartTLS, nil, dkimPrivate)
+	config.LocalAddr = "not-an-ip"
+	if _, err := NewBroadcastSender(config, provider); err == nil {
+		t.Fatal("NewBroadcastSender() accepted a non-IP local bind address")
+	}
 }
 
 type recordingProcessor struct{}

@@ -179,7 +179,7 @@ func TestStatusShowsCountsWithoutRenderingQueueOrQuarantineContent(t *testing.T)
 	ui, store := newTestServer(t)
 	ctx := context.Background()
 	msgID := framing.UUID("33333333-3333-4333-8333-333333333333")
-	if _, err := store.Enqueue(ctx, msgID, framing.TrackG2GAnon, []byte("private-payload-marker"), time.Now().Add(time.Minute)); err != nil {
+	if _, err := store.Enqueue(ctx, msgID, framing.TrackPrivateRelay, []byte("private-payload-marker"), time.Now().Add(time.Minute)); err != nil {
 		t.Fatalf("Enqueue() error = %v", err)
 	}
 	if _, err := store.AddQuarantine(ctx, []byte("raw-quarantine-marker"), "test parser failure"); err != nil {

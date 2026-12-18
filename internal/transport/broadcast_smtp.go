@@ -19,8 +19,6 @@ import (
 	"time"
 
 	"github.com/emersion/go-msgauth/dkim"
-	sasl "github.com/emersion/go-sasl"
-	smtp "github.com/emersion/go-smtp"
 	cryptocore "github.com/william6789123/tacmail/internal/crypto"
 	"github.com/william6789123/tacmail/internal/framing"
 )
@@ -37,6 +35,7 @@ type BroadcastSMTPConfig struct {
 	TLSMode         TLSMode
 	TLSConfig       *tls.Config
 	ClientName      string
+	LocalAddr       string
 	From            string
 	Recipient       string
 	Subject         string
@@ -61,6 +60,9 @@ func NewBroadcastSender(config BroadcastSMTPConfig, provider cryptocore.CryptoPr
 	if provider == nil {
 		return nil, errors.New("transport: crypto provider is required")
 	}
+	if strings.ContainsAny(config.RelayAddress, "\r\n") {
+		return nil, errors.New("transport: invalid relay address")
+	}
 	_, port, err := net.SplitHostPort(config.RelayAddress)
 	if err != nil {
 		return nil, fmt.Errorf("transport: invalid relay address: %w", err)
@@ -77,6 +79,9 @@ func NewBroadcastSender(config BroadcastSMTPConfig, provider cryptocore.CryptoPr
 	}
 	if config.TLSConfig != nil && config.TLSConfig.InsecureSkipVerify {
 		return nil, errors.New("transport: TLS certificate verification cannot be disabled")
+	}
+	if config.LocalAddr != "" && net.ParseIP(config.LocalAddr) == nil {
+		return nil, errors.New("transport: local address must be an IP address")
 	}
 	if config.DKIMSigner == nil || config.DKIMDomain == "" || config.DKIMSelector == "" {
 		return nil, errors.New("transport: DKIM domain, selector, and signer are required")
@@ -203,83 +208,19 @@ func (s *BroadcastSender) Send(
 	if err != nil {
 		return err
 	}
-	host, _, err := net.SplitHostPort(s.config.RelayAddress)
-	if err != nil {
-		return fmt.Errorf("transport: parse relay address: %w", err)
-	}
-	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
-	if s.config.TLSConfig != nil {
-		tlsConfig = s.config.TLSConfig.Clone()
-		if tlsConfig.MinVersion < tls.VersionTLS12 {
-			tlsConfig.MinVersion = tls.VersionTLS12
-		}
-	}
-	if tlsConfig.ServerName == "" {
-		tlsConfig.ServerName = host
-	}
-
-	dialer := &net.Dialer{Timeout: s.config.DialTimeout}
-	var conn net.Conn
-	if s.config.TLSMode == TLSImplicit {
-		tlsDialer := &tls.Dialer{NetDialer: dialer, Config: tlsConfig}
-		conn, err = tlsDialer.DialContext(ctx, "tcp", s.config.RelayAddress)
-	} else {
-		conn, err = dialer.DialContext(ctx, "tcp", s.config.RelayAddress)
-	}
-	if err != nil {
-		return fmt.Errorf("transport: connect to configured SMTP relay: %w", err)
-	}
-	conn = &boundedDeadlineConn{Conn: conn, timeout: s.config.WriteTimeout}
-	stopClose := context.AfterFunc(ctx, func() {
-		_ = conn.Close()
-	})
-	defer stopClose()
-	defer conn.Close()
-
-	var client *smtp.Client
-	if s.config.TLSMode == TLSStartTLS {
-		client, err = smtp.NewClientStartTLS(conn, tlsConfig)
-		if err != nil {
-			return fmt.Errorf("transport: SMTP STARTTLS: %w", err)
-		}
-	} else {
-		client = smtp.NewClient(conn)
-	}
-	client.CommandTimeout = s.config.WriteTimeout
-	client.SubmissionTimeout = s.config.WriteTimeout
-	defer client.Close()
-
-	if err := client.Hello(s.config.ClientName); err != nil {
-		return fmt.Errorf("transport: SMTP greeting: %w", err)
-	}
-	if s.config.Username != "" {
-		if err := client.Auth(sasl.NewPlainClient("", s.config.Username, s.config.Password)); err != nil {
-			return fmt.Errorf("transport: SMTP authentication failed: %w", err)
-		}
-	}
 	from, _ := parseMailbox(s.config.From)
 	recipient, _ := parseMailbox(s.config.Recipient)
-	if err := client.Mail(from.Address, nil); err != nil {
-		return fmt.Errorf("transport: SMTP MAIL FROM: %w", err)
-	}
-	if err := client.Rcpt(recipient.Address, nil); err != nil {
-		return fmt.Errorf("transport: SMTP RCPT TO: %w", err)
-	}
-	writer, err := client.Data()
-	if err != nil {
-		return fmt.Errorf("transport: SMTP DATA: %w", err)
-	}
-	if _, err := io.Copy(writer, bytes.NewReader(message)); err != nil {
-		_ = writer.Close()
-		return fmt.Errorf("transport: write SMTP message: %w", err)
-	}
-	if err := writer.Close(); err != nil {
-		return fmt.Errorf("transport: finish SMTP message: %w", err)
-	}
-	if err := client.Quit(); err != nil {
-		return fmt.Errorf("transport: close SMTP session: %w", err)
-	}
-	return nil
+	return sendSMTPMessage(ctx, smtpDeliveryConfig{
+		RelayAddress: s.config.RelayAddress,
+		TLSMode:      s.config.TLSMode,
+		TLSConfig:    s.config.TLSConfig,
+		ClientName:   s.config.ClientName,
+		LocalAddr:    s.config.LocalAddr,
+		Username:     s.config.Username,
+		Password:     s.config.Password,
+		DialTimeout:  s.config.DialTimeout,
+		WriteTimeout: s.config.WriteTimeout,
+	}, from.Address, recipient.Address, message)
 }
 
 func parseMailbox(value string) (*mail.Address, error) {

@@ -12,13 +12,14 @@ import (
 )
 
 var (
-	ErrDuplicateMessage   = errors.New("storage: message ID has already been processed")
-	ErrStalePolicy        = errors.New("storage: policy update is older than the current policy")
-	ErrInvalidSupersedes  = errors.New("storage: supersedes reference is not the active message")
-	ErrSequenceConflict   = errors.New("storage: sequence number already exists in thread")
-	ErrSequenceOutOfRange = errors.New("storage: sequence number exceeds SQLite integer range")
-	ErrInvalidTrack       = errors.New("storage: unsupported message track")
-	ErrNotFound           = errors.New("storage: record not found")
+	ErrDuplicateMessage    = errors.New("storage: message ID has already been processed")
+	ErrStalePolicy         = errors.New("storage: policy update is older than the current policy")
+	ErrInvalidSupersedes   = errors.New("storage: supersedes reference is not the active message")
+	ErrSequenceConflict    = errors.New("storage: sequence number already exists in thread")
+	ErrSequenceOutOfRange  = errors.New("storage: sequence number exceeds SQLite integer range")
+	ErrInvalidTrack        = errors.New("storage: unsupported message track")
+	ErrInvalidPrivateRelay = errors.New("storage: invalid private relay message")
+	ErrNotFound            = errors.New("storage: record not found")
 )
 
 type Message struct {
@@ -33,33 +34,18 @@ func (s *Store) CommitBroadcast(ctx context.Context, envelope framing.Envelope) 
 	if envelope.Track != framing.TrackPublicBroadcast {
 		return ErrInvalidTrack
 	}
-	if envelope.Seq > math.MaxInt64 {
-		return ErrSequenceOutOfRange
-	}
-	db, err := s.database()
+	sequence, err := sqliteSequence(envelope.Seq)
 	if err != nil {
 		return err
 	}
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := beginMessageTransaction(ctx, s, "broadcast")
 	if err != nil {
-		return fmt.Errorf("begin broadcast transaction: %w", err)
+		return err
 	}
 	defer tx.Rollback()
 
-	seenAt := time.Now().UTC().Format(time.RFC3339Nano)
-	result, err := tx.ExecContext(ctx,
-		"INSERT INTO seen_msg_ids (msg_id, seen_at) VALUES (?, ?) ON CONFLICT(msg_id) DO NOTHING",
-		string(envelope.MsgID), seenAt,
-	)
-	if err != nil {
-		return fmt.Errorf("record processed message ID: %w", err)
-	}
-	inserted, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("check processed message ID: %w", err)
-	}
-	if inserted == 0 {
-		return ErrDuplicateMessage
+	if err := recordSeenMessage(ctx, tx, envelope); err != nil {
+		return err
 	}
 
 	if envelope.Supersedes != nil {
@@ -71,7 +57,7 @@ func (s *Store) CommitBroadcast(ctx context.Context, envelope framing.Envelope) 
 		if err != nil {
 			return fmt.Errorf("read latest policy sequence: %w", err)
 		}
-		if latestSeq.Valid && latestSeq.Int64 >= int64(envelope.Seq) {
+		if latestSeq.Valid && latestSeq.Int64 >= sequence {
 			return ErrStalePolicy
 		}
 
@@ -88,43 +74,15 @@ func (s *Store) CommitBroadcast(ctx context.Context, envelope framing.Envelope) 
 		if err != nil {
 			return fmt.Errorf("read superseded policy: %w", err)
 		}
-		if supersededBy.Valid || targetSeq >= int64(envelope.Seq) {
+		if supersededBy.Valid || targetSeq >= sequence {
 			return ErrInvalidSupersedes
 		}
 	}
-	var sequenceExists int
-	if err := tx.QueryRowContext(ctx,
-		`SELECT EXISTS(
-			SELECT 1 FROM messages WHERE thread_id = ? AND track = ? AND seq = ?
-		)`,
-		envelope.ThreadID,
-		string(framing.TrackPublicBroadcast),
-		int64(envelope.Seq),
-	).Scan(&sequenceExists); err != nil {
-		return fmt.Errorf("check broadcast sequence: %w", err)
+	if err := checkMessageSequence(ctx, tx, envelope, sequence); err != nil {
+		return err
 	}
-	if sequenceExists == 1 {
-		return ErrSequenceConflict
-	}
-
-	_, err = tx.ExecContext(ctx,
-		`INSERT INTO messages
-			(msg_id, thread_id, track, cipher_suite_id, seq, created_at, expires_at,
-			 supersedes, sender_id, body)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		string(envelope.MsgID),
-		envelope.ThreadID,
-		string(envelope.Track),
-		string(envelope.CipherSuiteID),
-		int64(envelope.Seq),
-		envelope.CreatedAt.UTC().Format(time.RFC3339Nano),
-		envelope.ExpiresAt.UTC().Format(time.RFC3339Nano),
-		nullableUUID(envelope.Supersedes),
-		envelope.SenderID,
-		envelope.Body,
-	)
-	if err != nil {
-		return fmt.Errorf("store verified broadcast: %w", err)
+	if err := insertVerifiedMessage(ctx, tx, envelope, sequence); err != nil {
+		return err
 	}
 	if envelope.Supersedes != nil {
 		result, err := tx.ExecContext(ctx,
@@ -146,8 +104,130 @@ func (s *Store) CommitBroadcast(ctx context.Context, envelope framing.Envelope) 
 			return ErrInvalidSupersedes
 		}
 	}
+	return commitMessageTransaction(tx, "broadcast")
+}
+
+func (s *Store) CommitPrivateRelay(ctx context.Context, envelope framing.Envelope) error {
+	if err := envelope.Validate(); err != nil {
+		return fmt.Errorf("validate private relay envelope: %w", err)
+	}
+	if envelope.Track != framing.TrackPrivateRelay || envelope.Supersedes != nil {
+		return ErrInvalidPrivateRelay
+	}
+	sequence, err := sqliteSequence(envelope.Seq)
+	if err != nil {
+		return err
+	}
+	tx, err := beginMessageTransaction(ctx, s, "private relay")
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if err := recordSeenMessage(ctx, tx, envelope); err != nil {
+		return err
+	}
+	if err := checkMessageSequence(ctx, tx, envelope, sequence); err != nil {
+		return err
+	}
+	if err := insertVerifiedMessage(ctx, tx, envelope, sequence); err != nil {
+		return err
+	}
+	return commitMessageTransaction(tx, "private relay")
+}
+
+func beginMessageTransaction(ctx context.Context, store *Store, track string) (*sql.Tx, error) {
+	db, err := store.database()
+	if err != nil {
+		return nil, err
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin %s transaction: %w", track, err)
+	}
+	return tx, nil
+}
+
+func recordSeenMessage(ctx context.Context, tx *sql.Tx, envelope framing.Envelope) error {
+	seenAt := time.Now().UTC().Format(time.RFC3339Nano)
+	result, err := tx.ExecContext(ctx,
+		"INSERT INTO seen_msg_ids (msg_id, seen_at) VALUES (?, ?) ON CONFLICT(msg_id) DO NOTHING",
+		string(envelope.MsgID), seenAt,
+	)
+	if err != nil {
+		return fmt.Errorf("record processed message ID: %w", err)
+	}
+	inserted, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check processed message ID: %w", err)
+	}
+	if inserted == 0 {
+		return ErrDuplicateMessage
+	}
+	return nil
+}
+
+func sqliteSequence(sequence uint64) (int64, error) {
+	if sequence > math.MaxInt64 {
+		return 0, ErrSequenceOutOfRange
+	}
+	return int64(sequence), nil // #nosec G115 -- sequence is bounded to MaxInt64 above.
+}
+
+func checkMessageSequence(
+	ctx context.Context,
+	tx *sql.Tx,
+	envelope framing.Envelope,
+	sequence int64,
+) error {
+	var exists int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT EXISTS(
+			SELECT 1 FROM messages WHERE thread_id = ? AND track = ? AND seq = ?
+		)`,
+		envelope.ThreadID,
+		string(envelope.Track),
+		sequence,
+	).Scan(&exists); err != nil {
+		return fmt.Errorf("check message sequence: %w", err)
+	}
+	if exists == 1 {
+		return ErrSequenceConflict
+	}
+	return nil
+}
+
+func insertVerifiedMessage(
+	ctx context.Context,
+	tx *sql.Tx,
+	envelope framing.Envelope,
+	sequence int64,
+) error {
+	_, err := tx.ExecContext(ctx,
+		`INSERT INTO messages
+			(msg_id, thread_id, track, cipher_suite_id, seq, created_at, expires_at,
+			 supersedes, sender_id, body)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		string(envelope.MsgID),
+		envelope.ThreadID,
+		string(envelope.Track),
+		string(envelope.CipherSuiteID),
+		sequence,
+		envelope.CreatedAt.UTC().Format(time.RFC3339Nano),
+		envelope.ExpiresAt.UTC().Format(time.RFC3339Nano),
+		nullableUUID(envelope.Supersedes),
+		envelope.SenderID,
+		envelope.Body,
+	)
+	if err != nil {
+		return fmt.Errorf("store verified %s message: %w", envelope.Track, err)
+	}
+	return nil
+}
+
+func commitMessageTransaction(tx *sql.Tx, track string) error {
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit verified broadcast: %w", err)
+		return fmt.Errorf("commit verified %s message: %w", track, err)
 	}
 	return nil
 }

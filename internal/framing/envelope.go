@@ -15,7 +15,9 @@ type UUID string
 type Track string
 
 const (
-	TrackG2GAnon         Track = "g2g_anon"
+	TrackPrivateRelay Track = "private_relay"
+	// Deprecated: use TrackPrivateRelay.
+	TrackG2GAnon         Track = TrackPrivateRelay
 	TrackPublicBroadcast Track = "public_broadcast"
 )
 
@@ -79,7 +81,7 @@ func (e Envelope) Validate() error {
 		return errors.New("thread_id is required")
 	}
 	switch e.Track {
-	case TrackG2GAnon, TrackPublicBroadcast:
+	case TrackPrivateRelay, TrackPublicBroadcast:
 	default:
 		return fmt.Errorf("unsupported track %q", e.Track)
 	}
