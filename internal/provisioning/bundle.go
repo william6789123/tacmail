@@ -13,6 +13,7 @@ import (
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
@@ -321,9 +322,9 @@ func SealBundle(bundle BundleV2, pin []byte) ([]byte, error) {
 	header := make([]byte, headerSize)
 	copy(header[:7], bundleMagic)
 	offset := 7
-	putUint32(header[offset:offset+4], argonTime)
+	binary.BigEndian.PutUint32(header[offset:offset+4], argonTime)
 	offset += 4
-	putUint32(header[offset:offset+4], argonMemoryKiB)
+	binary.BigEndian.PutUint32(header[offset:offset+4], argonMemoryKiB)
 	offset += 4
 	header[offset] = argonThreads
 	offset++
@@ -360,9 +361,9 @@ func OpenBundle(data, pin []byte) (BundleV2, error) {
 		}
 	}()
 	offset := 7
-	timeCost := readUint32(data[offset : offset+4])
+	timeCost := binary.BigEndian.Uint32(data[offset : offset+4])
 	offset += 4
-	memoryCost := readUint32(data[offset : offset+4])
+	memoryCost := binary.BigEndian.Uint32(data[offset : offset+4])
 	offset += 4
 	threads := data[offset]
 	offset++
@@ -407,6 +408,7 @@ func ImportBundleFile(path string, encrypted, pin []byte) error {
 	if len(encrypted) < headerSize+16 || len(encrypted) > bundleMaxSize {
 		return ErrInvalidFile
 	}
+	// #nosec G304 -- path is supplied by local node configuration, not remote input.
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return fmt.Errorf("create imported bundle: %w", err)
@@ -728,17 +730,6 @@ func aesGCM(key []byte) (cipher.AEAD, error) {
 		return nil, fmt.Errorf("create bundle authenticator: %w", err)
 	}
 	return gcm, nil
-}
-
-func putUint32(dst []byte, value uint32) {
-	dst[0] = byte(value >> 24)
-	dst[1] = byte(value >> 16)
-	dst[2] = byte(value >> 8)
-	dst[3] = byte(value)
-}
-
-func readUint32(src []byte) uint32 {
-	return uint32(src[0])<<24 | uint32(src[1])<<16 | uint32(src[2])<<8 | uint32(src[3])
 }
 
 func zero(data []byte) {

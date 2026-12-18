@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -21,6 +22,27 @@ import (
 )
 
 var csrfInputPattern = regexp.MustCompile(`name="csrf" value="([^"]+)"`)
+
+func TestInternalErrorEscapesNewlinesInLoggedErrors(t *testing.T) {
+	ui, _ := newTestServer(t)
+	var output bytes.Buffer
+	previousWriter, previousFlags := log.Writer(), log.Flags()
+	log.SetOutput(&output)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(previousWriter)
+		log.SetFlags(previousFlags)
+	})
+
+	response := httptest.NewRecorder()
+	ui.internalError(response, "test operation", errors.New("bad input\nforged log entry"))
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("internal error status = %d, want %d", response.Code, http.StatusInternalServerError)
+	}
+	if strings.Contains(output.String(), "\nforged log entry") {
+		t.Fatalf("logged error contains an unescaped injected line: %q", output.String())
+	}
+}
 
 func TestUnauthenticatedDashboardRedirectsToLogin(t *testing.T) {
 	ui, _ := newTestServer(t)

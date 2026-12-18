@@ -606,7 +606,7 @@ func (s *Server) renderStatus(w http.ResponseWriter, name string, data pageData,
 }
 
 func (s *Server) internalError(w http.ResponseWriter, operation string, err error) {
-	log.Printf("web: %s: %v", operation, err)
+	log.Printf("web: %s: %q", operation, err.Error())
 	http.Error(w, "目前無法讀取資料，請稍後重試。", http.StatusInternalServerError)
 }
 

@@ -142,6 +142,7 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) error {
 }
 
 func readInput(path string) ([]byte, error) {
+	// #nosec G304 -- paths are explicit local operator inputs, not remote data.
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read input %q: %w", path, err)
@@ -167,6 +168,7 @@ func readJSON(path string, target any) error {
 }
 
 func writeNewPrivateFile(path string, data []byte) error {
+	// #nosec G304 -- the destination path is explicitly selected by the local operator.
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return fmt.Errorf("create bundle file: %w", err)
