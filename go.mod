@@ -1,6 +1,6 @@
 module github.com/william6789123/tacmail
 
-go 1.25.10
+go 1.27.5
 
 require (
 	github.com/cloudflare/circl v1.6.4
