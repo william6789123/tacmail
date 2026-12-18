@@ -1,0 +1,222 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/william6789123/tacmail/internal/framing"
+)
+
+type OutboxStatus string
+
+const (
+	OutboxQueued   OutboxStatus = "queued"
+	OutboxRetrying OutboxStatus = "retrying"
+	OutboxSent     OutboxStatus = "sent"
+	OutboxFailed   OutboxStatus = "failed"
+)
+
+type OutboxItem struct {
+	ID          int64
+	MsgID       framing.UUID
+	Track       framing.Track
+	Payload     []byte
+	RetryCount  int
+	NextRetryAt time.Time
+	Status      OutboxStatus
+	CreatedAt   time.Time
+}
+
+var ErrInvalidOutboxItem = errors.New("storage: invalid outbox item")
+
+func (s *Store) Enqueue(
+	ctx context.Context,
+	msgID framing.UUID,
+	track framing.Track,
+	payload []byte,
+	nextRetryAt time.Time,
+) (int64, error) {
+	if !validTrack(track) || msgID == "" || payload == nil || nextRetryAt.IsZero() {
+		return 0, ErrInvalidOutboxItem
+	}
+	db, err := s.database()
+	if err != nil {
+		return 0, err
+	}
+	now := time.Now().UTC()
+	result, err := db.ExecContext(ctx,
+		`INSERT INTO outbox_queue
+			(msg_id, track, payload, retry_count, next_retry_at, status, created_at)
+		 VALUES (?, ?, ?, 0, ?, ?, ?)`,
+		string(msgID),
+		string(track),
+		payload,
+		nextRetryAt.UTC().Format(time.RFC3339Nano),
+		string(OutboxQueued),
+		now.Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("enqueue message: %w", err)
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return 0, fmt.Errorf("read enqueued message ID: %w", err)
+	}
+	return id, nil
+}
+
+func (s *Store) GetOutboxItem(ctx context.Context, id int64) (OutboxItem, error) {
+	db, err := s.database()
+	if err != nil {
+		return OutboxItem{}, err
+	}
+	item, err := scanOutboxItem(db.QueryRowContext(ctx,
+		`SELECT id, msg_id, track, payload, retry_count, next_retry_at, status, created_at
+		 FROM outbox_queue WHERE id = ?`,
+		id,
+	))
+	if errors.Is(err, sql.ErrNoRows) {
+		return OutboxItem{}, ErrNotFound
+	}
+	return item, err
+}
+
+func (s *Store) ListOutbox(ctx context.Context, limit int) ([]OutboxItem, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("outbox limit must be positive")
+	}
+	db, err := s.database()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT id, msg_id, track, payload, retry_count, next_retry_at, status, created_at
+		 FROM outbox_queue ORDER BY id LIMIT ?`,
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list outbox: %w", err)
+	}
+	defer rows.Close()
+	items := make([]OutboxItem, 0)
+	for rows.Next() {
+		item, err := scanOutboxItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read outbox: %w", err)
+	}
+	return items, nil
+}
+
+func (s *Store) UpdateOutbox(
+	ctx context.Context,
+	id int64,
+	retryCount int,
+	nextRetryAt time.Time,
+	status OutboxStatus,
+) error {
+	if id <= 0 || retryCount < 0 || nextRetryAt.IsZero() || !validOutboxStatus(status) {
+		return ErrInvalidOutboxItem
+	}
+	db, err := s.database()
+	if err != nil {
+		return err
+	}
+	result, err := db.ExecContext(ctx,
+		`UPDATE outbox_queue
+		 SET retry_count = ?, next_retry_at = ?, status = ?
+		 WHERE id = ?`,
+		retryCount,
+		nextRetryAt.UTC().Format(time.RFC3339Nano),
+		string(status),
+		id,
+	)
+	if err != nil {
+		return fmt.Errorf("update outbox item: %w", err)
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check outbox update: %w", err)
+	}
+	if updated == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) DeleteOutbox(ctx context.Context, id int64) error {
+	db, err := s.database()
+	if err != nil {
+		return err
+	}
+	result, err := db.ExecContext(ctx, "DELETE FROM outbox_queue WHERE id = ?", id)
+	if err != nil {
+		return fmt.Errorf("delete outbox item: %w", err)
+	}
+	deleted, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check outbox deletion: %w", err)
+	}
+	if deleted == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func scanOutboxItem(row rowScanner) (OutboxItem, error) {
+	var (
+		item                              OutboxItem
+		msgID, track, nextRetryAt, status string
+		createdAt                         string
+	)
+	if err := row.Scan(
+		&item.ID,
+		&msgID,
+		&track,
+		&item.Payload,
+		&item.RetryCount,
+		&nextRetryAt,
+		&status,
+		&createdAt,
+	); err != nil {
+		return OutboxItem{}, err
+	}
+	item.MsgID = framing.UUID(msgID)
+	item.Track = framing.Track(track)
+	item.Status = OutboxStatus(status)
+	var err error
+	item.NextRetryAt, err = time.Parse(time.RFC3339Nano, nextRetryAt)
+	if err != nil {
+		return OutboxItem{}, fmt.Errorf("parse outbox retry time: %w", err)
+	}
+	item.CreatedAt, err = time.Parse(time.RFC3339Nano, createdAt)
+	if err != nil {
+		return OutboxItem{}, fmt.Errorf("parse outbox creation time: %w", err)
+	}
+	if item.NextRetryAt.IsZero() || item.CreatedAt.IsZero() || !validTrack(item.Track) ||
+		item.RetryCount < 0 || !validOutboxStatus(item.Status) {
+		return OutboxItem{}, fmt.Errorf("stored outbox item is invalid")
+	}
+	item.Payload = append([]byte(nil), item.Payload...)
+	return item, nil
+}
+
+func validTrack(track framing.Track) bool {
+	return track == framing.TrackG2GAnon || track == framing.TrackPublicBroadcast
+}
+
+func validOutboxStatus(status OutboxStatus) bool {
+	switch status {
+	case OutboxQueued, OutboxRetrying, OutboxSent, OutboxFailed:
+		return true
+	default:
+		return false
+	}
+}
