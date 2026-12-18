@@ -1,6 +1,6 @@
 # TACMAIL
 
-TACMAIL is a Go 1.24 prototype for validating and delivering signed public
+TACMAIL is a Go 1.25.10+ prototype for validating and delivering signed public
 broadcast messages. It includes offline PKI validation, cryptographic suite
 selection, a SQLite-backed processor, and a single-relay TLS SMTP path.
 
