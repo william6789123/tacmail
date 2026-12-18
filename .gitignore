@@ -3,6 +3,7 @@
 *.db
 *.db-shm
 *.db-wal
+*.resil
 coverage
 coverage.out
 *.test

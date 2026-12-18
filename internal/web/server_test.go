@@ -1,11 +1,17 @@
 package web
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -17,12 +23,115 @@ import (
 
 var csrfInputPattern = regexp.MustCompile(`name="csrf" value="([^"]+)"`)
 
+func TestInternalErrorEscapesNewlinesInLoggedErrors(t *testing.T) {
+	ui, _ := newTestServer(t)
+	var output bytes.Buffer
+	previousWriter, previousFlags := log.Writer(), log.Flags()
+	log.SetOutput(&output)
+	log.SetFlags(0)
+	t.Cleanup(func() {
+		log.SetOutput(previousWriter)
+		log.SetFlags(previousFlags)
+	})
+
+	response := httptest.NewRecorder()
+	ui.internalError(response, "test operation", errors.New("bad input\nforged log entry"))
+	if response.Code != http.StatusInternalServerError {
+		t.Fatalf("internal error status = %d, want %d", response.Code, http.StatusInternalServerError)
+	}
+	if strings.Contains(output.String(), "\nforged log entry") {
+		t.Fatalf("logged error contains an unescaped injected line: %q", output.String())
+	}
+}
+
 func TestUnauthenticatedDashboardRedirectsToLogin(t *testing.T) {
 	ui, _ := newTestServer(t)
 	response := serve(t, ui, http.MethodGet, "/broadcasts", "", nil, "")
 	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/login" {
 		t.Fatalf("GET /broadcasts = %d, Location %q; want redirect to /login",
 			response.Code, response.Header().Get("Location"))
+	}
+}
+
+func TestFirstLoginRedirectsToBundleSetupAndRejectsTamperedPackage(t *testing.T) {
+	store, err := storage.Open(context.Background(), ":memory:")
+	if err != nil {
+		t.Fatalf("storage.Open() error = %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	bundlePath := filepath.Join(t.TempDir(), "node.resil")
+	ui, err := New(Config{PIN: "123456", Store: store, ProvisioningPath: bundlePath})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	loginPage := serve(t, ui, http.MethodGet, "/login", "", nil, "")
+	csrf := extractCSRF(t, loginPage.Body.String())
+	loginForm := url.Values{"csrf": {csrf}, "pin": {"123456"}}
+	loginResponse := serve(t, ui, http.MethodPost, "/login", loginForm.Encode(),
+		loginPage.Result().Cookies()[0], "application/x-www-form-urlencoded")
+	if loginResponse.Code != http.StatusSeeOther || loginResponse.Header().Get("Location") != "/setup" {
+		t.Fatalf("first login = %d, Location %q; want redirect to /setup",
+			loginResponse.Code, loginResponse.Header().Get("Location"))
+	}
+	cookie := loginResponse.Result().Cookies()[0]
+	setupPage := serve(t, ui, http.MethodGet, "/setup", "", cookie, "")
+	if setupPage.Code != http.StatusOK || !strings.Contains(setupPage.Body.String(), "不會啟用 Mixnet") {
+		t.Fatalf("setup page did not clearly state current capability boundaries")
+	}
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	if err := writer.WriteField("csrf", extractCSRF(t, setupPage.Body.String())); err != nil {
+		t.Fatalf("write CSRF field: %v", err)
+	}
+	if err := writer.WriteField("pin", "123456"); err != nil {
+		t.Fatalf("write PIN field: %v", err)
+	}
+	part, err := writer.CreateFormFile("bundle", "tampered.resil")
+	if err != nil {
+		t.Fatalf("create upload part: %v", err)
+	}
+	if _, err := io.WriteString(part, "not-an-authenticated-resil-package"); err != nil {
+		t.Fatalf("write upload part: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("close multipart writer: %v", err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/setup", &body)
+	request.Host = "127.0.0.1"
+	request.Header.Set("Origin", "http://127.0.0.1")
+	request.Header.Set("Content-Type", writer.FormDataContentType())
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	ui.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("POST /setup(tampered file) = %d, want %d", response.Code, http.StatusBadRequest)
+	}
+	if _, err := os.Stat(bundlePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("tampered upload created bundle file: %v", err)
+	}
+}
+
+func TestFiveIncorrectLoginPINsLockForFiveMinutes(t *testing.T) {
+	ui, _ := newTestServer(t)
+	loginPage := serve(t, ui, http.MethodGet, "/login", "", nil, "")
+	cookie := loginPage.Result().Cookies()[0]
+	csrf := extractCSRF(t, loginPage.Body.String())
+	for attempt := 1; attempt <= 5; attempt++ {
+		form := url.Values{"csrf": {csrf}, "pin": {"654321"}}
+		response := serve(t, ui, http.MethodPost, "/login", form.Encode(), cookie, "application/x-www-form-urlencoded")
+		want := http.StatusUnauthorized
+		if attempt == 5 {
+			want = http.StatusTooManyRequests
+		}
+		if response.Code != want {
+			t.Fatalf("failed login attempt %d = %d, want %d", attempt, response.Code, want)
+		}
+	}
+	form := url.Values{"csrf": {csrf}, "pin": {"123456"}}
+	response := serve(t, ui, http.MethodPost, "/login", form.Encode(), cookie, "application/x-www-form-urlencoded")
+	if response.Code != http.StatusTooManyRequests {
+		t.Fatalf("login during lockout = %d, want %d", response.Code, http.StatusTooManyRequests)
 	}
 }
 

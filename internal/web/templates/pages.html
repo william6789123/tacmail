@@ -51,6 +51,7 @@
         <a href="/broadcasts" {{if eq .Active "broadcasts"}}aria-current="page"{{end}}>官方政策公告</a>
         <a href="/g2g" {{if eq .Active "g2g"}}aria-current="page"{{end}}>政府匿名通聯</a>
         <a href="/status" {{if eq .Active "status"}}aria-current="page"{{end}}>通道與隔離區</a>
+        {{if .SetupEnabled}}<a href="/setup" {{if eq .Active "setup"}}aria-current="page"{{end}}>身分包設定</a>{{end}}
       </nav>
       <main class="content">
         <p class="eyebrow">TACMAIL · 研究原型</p>
@@ -126,5 +127,30 @@
     <p>可疑原始內容不會在此頁呈現。</p>
   </article>
 </section>
+{{template "shell-end" .}}
+{{end}}
+
+{{define "setup"}}
+{{template "shell-start" .}}
+<p class="intro">匯入前會以離線憑證鏈、CRL、PQC 金鑰與目錄資料驗證身分包；只把原本已加密的封包以權限 0600 儲存。</p>
+{{if .SetupComplete}}
+  <section class="notice notice-warning">
+    <h2>封包已驗證並儲存</h2>
+    <p>目前原型不會熱載入 CryptoProvider、Mixnet 路由或傳輸通道；政府匿名通聯仍未啟用。請勿用此原型傳送機密資料。</p>
+  </section>
+{{else}}
+  <section class="notice notice-warning">
+    <h2>本機原型限制</h2>
+    <p>這只會驗證並安全儲存加密身分包，不會啟用 Mixnet 或 G2G 通訊，也不支援熱重載。</p>
+  </section>
+  <form class="bundle-form" method="post" action="/setup" enctype="multipart/form-data">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <label for="bundle">加密的 .resil v2 身分包</label>
+    <input id="bundle" name="bundle" type="file" accept=".resil,application/octet-stream" required>
+    <label for="bundle-pin">身分包 PIN（6-12 位數字）</label>
+    <input id="bundle-pin" name="pin" type="password" inputmode="numeric" pattern="[0-9]{6,12}" minlength="6" maxlength="12" autocomplete="off" required>
+    <button class="button button-primary" type="submit">驗證並匯入</button>
+  </form>
+{{end}}
 {{template "shell-end" .}}
 {{end}}
