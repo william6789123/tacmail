@@ -1,0 +1,591 @@
+package web
+
+import (
+	"context"
+	"crypto/pbkdf2"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"embed"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/william6789123/tacmail/internal/storage"
+)
+
+const (
+	sessionCookieName = "tacmail_session"
+	pinIterations     = 310_000
+	sessionMaxAge     = 8 * time.Hour
+	messageLimit      = 500
+)
+
+var (
+	ErrInvalidConfig = errors.New("web: invalid local UI configuration")
+	ErrNonLoopback   = errors.New("web: only loopback addresses are allowed")
+
+	sessionTokenPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+)
+
+//go:embed templates/*.html static/*
+var embeddedFiles embed.FS
+
+type DashboardStore interface {
+	ListBroadcasts(context.Context, int) ([]storage.Message, error)
+	CountOutbox(context.Context) (int, error)
+	CountQuarantine(context.Context) (int, error)
+}
+
+type Config struct {
+	PIN        string
+	Store      DashboardStore
+	SessionTTL time.Duration
+}
+
+type Server struct {
+	store      DashboardStore
+	pinSalt    []byte
+	pinDigest  []byte
+	sessionTTL time.Duration
+	templates  *template.Template
+	static     http.Handler
+
+	mu                sync.Mutex
+	sessions          map[string]session
+	failedLoginCount  int
+	loginBlockedUntil time.Time
+}
+
+type session struct {
+	csrfToken     string
+	expiresAt     time.Time
+	authenticated bool
+}
+
+type pageData struct {
+	Title           string
+	Active          string
+	CSRFToken       string
+	Error           string
+	Announcements   []announcement
+	QueueCount      int
+	QuarantineCount int
+}
+
+type announcement struct {
+	CreatedAt string
+	Body      string
+	Inactive  bool
+	Status    string
+}
+
+func New(config Config) (*Server, error) {
+	if config.Store == nil || !validPIN(config.PIN) {
+		return nil, ErrInvalidConfig
+	}
+	if config.SessionTTL == 0 {
+		config.SessionTTL = 30 * time.Minute
+	}
+	if config.SessionTTL < time.Minute || config.SessionTTL > sessionMaxAge {
+		return nil, ErrInvalidConfig
+	}
+
+	salt := make([]byte, 32)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, fmt.Errorf("web: generate PIN salt: %w", err)
+	}
+	digest, err := derivePIN(config.PIN, salt)
+	if err != nil {
+		return nil, fmt.Errorf("web: derive PIN verifier: %w", err)
+	}
+	parsedTemplates, err := template.ParseFS(embeddedFiles, "templates/*.html")
+	if err != nil {
+		return nil, fmt.Errorf("web: parse embedded templates: %w", err)
+	}
+	staticFiles, err := fs.Sub(embeddedFiles, "static")
+	if err != nil {
+		return nil, fmt.Errorf("web: load embedded static files: %w", err)
+	}
+
+	return &Server{
+		store:      config.Store,
+		pinSalt:    salt,
+		pinDigest:  digest,
+		sessionTTL: config.SessionTTL,
+		templates:  parsedTemplates,
+		static:     http.StripPrefix("/static/", http.FileServer(http.FS(staticFiles))),
+		sessions:   make(map[string]session),
+	}, nil
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	setSecurityHeaders(w)
+	if !isLoopbackHost(r.Host) {
+		http.Error(w, "此介面僅接受本機連線。", http.StatusForbidden)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/static/") {
+		s.static.ServeHTTP(w, r)
+		return
+	}
+
+	switch r.URL.Path {
+	case "/":
+		http.Redirect(w, r, "/broadcasts", http.StatusSeeOther)
+	case "/login":
+		s.login(w, r)
+	case "/logout":
+		s.logout(w, r)
+	case "/broadcasts":
+		s.broadcasts(w, r)
+	case "/g2g":
+		s.g2g(w, r)
+	case "/g2g/send":
+		s.rejectG2GSend(w, r)
+	case "/status":
+		s.status(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (s *Server) ListenAndServe(address string) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("web: invalid listen address: %w", err)
+	}
+	ip := net.ParseIP(strings.Trim(host, "[]"))
+	if ip == nil || !ip.IsLoopback() {
+		return ErrNonLoopback
+	}
+	server := &http.Server{
+		Addr:              address,
+		Handler:           s,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	err = server.ListenAndServe()
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if current, ok := s.getSession(r); ok && current.authenticated {
+			http.Redirect(w, r, "/broadcasts", http.StatusSeeOther)
+			return
+		}
+		current, cookie, err := s.ensureSession(r)
+		if err != nil {
+			s.internalError(w, "create login session", err)
+			return
+		}
+		if cookie != nil {
+			http.SetCookie(w, cookie)
+		}
+		s.render(w, "login", pageData{Title: "本機登入", CSRFToken: current.csrfToken})
+	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, 1024)
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "登入資料格式無效。", http.StatusBadRequest)
+			return
+		}
+		current, ok := s.getSession(r)
+		if !ok || current.authenticated || !s.validCSRF(r, current) || !sameOrigin(r) {
+			http.Error(w, "登入請求已拒絕。", http.StatusForbidden)
+			return
+		}
+		if s.isLoginBlocked() {
+			http.Error(w, "登入暫時受限，請稍後重試。", http.StatusTooManyRequests)
+			return
+		}
+		if !s.verifyPIN(r.Form.Get("pin")) {
+			blocked := s.recordFailedLogin()
+			status := http.StatusUnauthorized
+			message := "PIN 不正確。"
+			if blocked {
+				status = http.StatusTooManyRequests
+				message = "登入暫時受限，請稍後重試。"
+			}
+			s.renderStatus(w, "login", pageData{Title: "本機登入", Error: message, CSRFToken: current.csrfToken}, status)
+			return
+		}
+		s.resetFailedLogins()
+		s.deleteSession(r)
+		_, cookie, err := s.createSession(true)
+		if err != nil {
+			s.internalError(w, "create authenticated session", err)
+			return
+		}
+		http.SetCookie(w, cookie)
+		http.Redirect(w, r, "/broadcasts", http.StatusSeeOther)
+	default:
+		methodNotAllowed(w, http.MethodGet, http.MethodPost)
+	}
+}
+
+func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	current, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if err := parseCSRFForm(w, r); err != nil {
+		http.Error(w, "登出請求格式無效。", http.StatusBadRequest)
+		return
+	}
+	if !s.validCSRF(r, current) || !sameOrigin(r) {
+		http.Error(w, "登出請求已拒絕。", http.StatusForbidden)
+		return
+	}
+	s.deleteSession(r)
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+
+func (s *Server) broadcasts(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	current, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	messages, err := s.store.ListBroadcasts(r.Context(), messageLimit)
+	if err != nil {
+		s.internalError(w, "read verified broadcasts", err)
+		return
+	}
+	now := time.Now()
+	items := make([]announcement, 0, len(messages))
+	for _, message := range messages {
+		envelope := message.Envelope
+		item := announcement{
+			CreatedAt: envelope.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"),
+			Body:      string(envelope.Body),
+		}
+		switch {
+		case message.SupersededBy != nil:
+			item.Inactive = true
+			item.Status = "已被取代"
+		case !envelope.ExpiresAt.After(now):
+			item.Inactive = true
+			item.Status = "已過期"
+		default:
+			item.Status = "簽章已驗證"
+		}
+		items = append(items, item)
+	}
+	s.render(w, "broadcasts", pageData{
+		Title:         "官方政策公告",
+		Active:        "broadcasts",
+		CSRFToken:     current.csrfToken,
+		Announcements: items,
+	})
+}
+
+func (s *Server) g2g(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	current, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	s.render(w, "g2g", pageData{
+		Title:     "政府匿名通聯",
+		Active:    "g2g",
+		CSRFToken: current.csrfToken,
+	})
+}
+
+func (s *Server) rejectG2GSend(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w, http.MethodPost)
+		return
+	}
+	current, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	if err := parseCSRFForm(w, r); err != nil {
+		http.Error(w, "送出請求格式無效。", http.StatusBadRequest)
+		return
+	}
+	if !s.validCSRF(r, current) || !sameOrigin(r) {
+		http.Error(w, "送出請求已拒絕。", http.StatusForbidden)
+		return
+	}
+	http.Error(w, "匿名通聯尚未實作；訊息未送出、未排隊且未保存。", http.StatusNotImplemented)
+}
+
+func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		methodNotAllowed(w, http.MethodGet)
+		return
+	}
+	current, ok := s.requireSession(w, r)
+	if !ok {
+		return
+	}
+	queueCount, err := s.store.CountOutbox(r.Context())
+	if err != nil {
+		s.internalError(w, "count queued items", err)
+		return
+	}
+	quarantineCount, err := s.store.CountQuarantine(r.Context())
+	if err != nil {
+		s.internalError(w, "count quarantined items", err)
+		return
+	}
+	s.render(w, "status", pageData{
+		Title:           "通道與隔離區",
+		Active:          "status",
+		CSRFToken:       current.csrfToken,
+		QueueCount:      queueCount,
+		QuarantineCount: quarantineCount,
+	})
+}
+
+func (s *Server) requireSession(w http.ResponseWriter, r *http.Request) (session, bool) {
+	current, ok := s.getSession(r)
+	if !ok || !current.authenticated {
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
+		return session{}, false
+	}
+	return current, true
+}
+
+func (s *Server) ensureSession(r *http.Request) (session, *http.Cookie, error) {
+	if current, ok := s.getSession(r); ok {
+		return current, nil, nil
+	}
+	current, cookie, err := s.createSession(false)
+	if err != nil {
+		return session{}, nil, err
+	}
+	return current, cookie, nil
+}
+
+func (s *Server) createSession(authenticated bool) (session, *http.Cookie, error) {
+	sessionID, err := randomToken()
+	if err != nil {
+		return session{}, nil, err
+	}
+	csrfToken, err := randomToken()
+	if err != nil {
+		return session{}, nil, err
+	}
+	now := time.Now()
+	current := session{
+		csrfToken:     csrfToken,
+		expiresAt:     now.Add(s.sessionTTL),
+		authenticated: authenticated,
+	}
+	s.mu.Lock()
+	s.sessions[sessionID] = current
+	s.mu.Unlock()
+	return current, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    sessionID,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		Expires:  current.expiresAt,
+	}, nil
+}
+
+func (s *Server) getSession(r *http.Request) (session, bool) {
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil || !sessionTokenPattern.MatchString(cookie.Value) {
+		return session{}, false
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, ok := s.sessions[cookie.Value]
+	if !ok {
+		return session{}, false
+	}
+	if !current.expiresAt.After(now) {
+		delete(s.sessions, cookie.Value)
+		return session{}, false
+	}
+	current.expiresAt = now.Add(s.sessionTTL)
+	s.sessions[cookie.Value] = current
+	return current, true
+}
+
+func (s *Server) deleteSession(r *http.Request) {
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.sessions, cookie.Value)
+	s.mu.Unlock()
+}
+
+func (s *Server) validCSRF(r *http.Request, current session) bool {
+	token := r.Form.Get("csrf")
+	if !sessionTokenPattern.MatchString(token) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(current.csrfToken), []byte(token)) == 1
+}
+
+func (s *Server) verifyPIN(pin string) bool {
+	candidate, err := derivePIN(pin, s.pinSalt)
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare(candidate, s.pinDigest) == 1
+}
+
+func (s *Server) isLoginBlocked() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return time.Now().Before(s.loginBlockedUntil)
+}
+
+func (s *Server) recordFailedLogin() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failedLoginCount++
+	if s.failedLoginCount < 5 {
+		return false
+	}
+	s.failedLoginCount = 0
+	s.loginBlockedUntil = time.Now().Add(30 * time.Second)
+	return true
+}
+
+func (s *Server) resetFailedLogins() {
+	s.mu.Lock()
+	s.failedLoginCount = 0
+	s.loginBlockedUntil = time.Time{}
+	s.mu.Unlock()
+}
+
+func (s *Server) render(w http.ResponseWriter, name string, data pageData) {
+	s.renderStatus(w, name, data, http.StatusOK)
+}
+
+func (s *Server) renderStatus(w http.ResponseWriter, name string, data pageData, status int) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	if err := s.templates.ExecuteTemplate(w, name, data); err != nil {
+		log.Printf("web: render %s page: %v", name, err)
+	}
+}
+
+func (s *Server) internalError(w http.ResponseWriter, operation string, err error) {
+	log.Printf("web: %s: %v", operation, err)
+	http.Error(w, "目前無法讀取資料，請稍後重試。", http.StatusInternalServerError)
+}
+
+func validPIN(pin string) bool {
+	if len(pin) < 6 || len(pin) > 12 {
+		return false
+	}
+	for _, character := range pin {
+		if !unicode.IsDigit(character) || character > unicode.MaxASCII {
+			return false
+		}
+	}
+	return true
+}
+
+func derivePIN(pin string, salt []byte) ([]byte, error) {
+	return pbkdf2.Key(sha256.New, pin, salt, pinIterations, sha256.Size)
+}
+
+func randomToken() (string, error) {
+	value := make([]byte, 32)
+	if _, err := rand.Read(value); err != nil {
+		return "", fmt.Errorf("generate session token: %w", err)
+	}
+	return base64.RawURLEncoding.EncodeToString(value), nil
+}
+
+func sameOrigin(r *http.Request) bool {
+	value := r.Header.Get("Origin")
+	if value == "null" {
+		return strings.EqualFold(r.Header.Get("Sec-Fetch-Site"), "same-origin") && isLoopbackHost(r.Host)
+	}
+	if value == "" {
+		value = r.Header.Get("Referer")
+	}
+	origin, err := url.Parse(value)
+	if err != nil || origin.Host == "" {
+		return false
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return strings.EqualFold(origin.Scheme, scheme) &&
+		strings.EqualFold(origin.Host, r.Host) &&
+		isLoopbackHost(origin.Hostname())
+}
+
+func isLoopbackHost(host string) bool {
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		host = parsedHost
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func parseCSRFForm(w http.ResponseWriter, r *http.Request) error {
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	return r.ParseForm()
+}
+
+func setSecurityHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'none'; object-src 'none'; frame-ancestors 'none'")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+}
+
+func methodNotAllowed(w http.ResponseWriter, methods ...string) {
+	w.Header().Set("Allow", strings.Join(methods, ", "))
+	http.Error(w, "不支援此請求方法。", http.StatusMethodNotAllowed)
+}

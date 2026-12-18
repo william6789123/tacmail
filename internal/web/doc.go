@@ -1,2 +1,2 @@
-// Package web reserves the embedded local web UI.
+// Package web provides the PIN-protected, loopback-only local interface.
 package web

@@ -1,0 +1,246 @@
+package web
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"regexp"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/william6789123/tacmail/internal/framing"
+	"github.com/william6789123/tacmail/internal/storage"
+)
+
+var csrfInputPattern = regexp.MustCompile(`name="csrf" value="([^"]+)"`)
+
+func TestUnauthenticatedDashboardRedirectsToLogin(t *testing.T) {
+	ui, _ := newTestServer(t)
+	response := serve(t, ui, http.MethodGet, "/broadcasts", "", nil, "")
+	if response.Code != http.StatusSeeOther || response.Header().Get("Location") != "/login" {
+		t.Fatalf("GET /broadcasts = %d, Location %q; want redirect to /login",
+			response.Code, response.Header().Get("Location"))
+	}
+}
+
+func TestG2GSendIsRejectedWithoutQueueing(t *testing.T) {
+	ui, store := newTestServer(t)
+	cookie := login(t, ui)
+
+	page := serve(t, ui, http.MethodGet, "/g2g", "", cookie, "")
+	if !strings.Contains(page.Body.String(), "此功能尚未啟用") ||
+		strings.Contains(page.Body.String(), "後量子加密保護中") {
+		t.Fatalf("G2G page did not clearly present the unavailable capability")
+	}
+	csrf := extractCSRF(t, page.Body.String())
+	form := url.Values{"csrf": {csrf}, "message": {"must not be queued"}}
+	response := serve(t, ui, http.MethodPost, "/g2g/send", form.Encode(), cookie, "application/x-www-form-urlencoded")
+	if response.Code != http.StatusNotImplemented {
+		t.Fatalf("POST /g2g/send = %d, want %d", response.Code, http.StatusNotImplemented)
+	}
+	if !strings.Contains(response.Body.String(), "未送出、未排隊且未保存") {
+		t.Fatalf("G2G rejection did not state that the message was not processed")
+	}
+	count, err := store.CountOutbox(context.Background())
+	if err != nil {
+		t.Fatalf("CountOutbox() error = %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("outbox count = %d, want 0", count)
+	}
+}
+
+func TestStaticAssetsAreEmbeddedAndOffline(t *testing.T) {
+	ui, _ := newTestServer(t)
+	for _, path := range []string{"/static/app.css", "/static/app.js"} {
+		response := serve(t, ui, http.MethodGet, path, "", nil, "")
+		if response.Code != http.StatusOK {
+			t.Errorf("GET %s = %d, want %d", path, response.Code, http.StatusOK)
+		}
+		if strings.Contains(response.Body.String(), "https://") || strings.Contains(response.Body.String(), "http://") {
+			t.Errorf("%s contains an external URL", path)
+		}
+	}
+}
+
+func TestStatusShowsCountsWithoutRenderingQueueOrQuarantineContent(t *testing.T) {
+	ui, store := newTestServer(t)
+	ctx := context.Background()
+	msgID := framing.UUID("33333333-3333-4333-8333-333333333333")
+	if _, err := store.Enqueue(ctx, msgID, framing.TrackG2GAnon, []byte("private-payload-marker"), time.Now().Add(time.Minute)); err != nil {
+		t.Fatalf("Enqueue() error = %v", err)
+	}
+	if _, err := store.AddQuarantine(ctx, []byte("raw-quarantine-marker"), "test parser failure"); err != nil {
+		t.Fatalf("AddQuarantine() error = %v", err)
+	}
+
+	cookie := login(t, ui)
+	response := serve(t, ui, http.MethodGet, "/status", "", cookie, "")
+	body := response.Body.String()
+	if response.Code != http.StatusOK {
+		t.Fatalf("GET /status = %d, want %d", response.Code, http.StatusOK)
+	}
+	if strings.Contains(body, "private-payload-marker") || strings.Contains(body, "raw-quarantine-marker") {
+		t.Fatal("status page rendered queued or quarantined content")
+	}
+	if strings.Count(body, `class="metric">1</p>`) != 2 {
+		t.Fatal("status page did not show both aggregate counts")
+	}
+}
+
+func TestBroadcastsShowVerifiedPublicMessagesAndCollapseSuperseded(t *testing.T) {
+	ui, store := newTestServer(t)
+	now := time.Now().UTC()
+	first := testEnvelope("11111111-1111-4111-8111-111111111111", 1, now.Add(-time.Hour), now.Add(time.Hour), []byte("<script>alert(1)</script>"))
+	if err := store.CommitBroadcast(context.Background(), first); err != nil {
+		t.Fatalf("CommitBroadcast(first) error = %v", err)
+	}
+	firstID := first.MsgID
+	second := testEnvelope("22222222-2222-4222-8222-222222222222", 2, now, now.Add(time.Hour), []byte("Updated policy"))
+	second.Supersedes = &firstID
+	if err := store.CommitBroadcast(context.Background(), second); err != nil {
+		t.Fatalf("CommitBroadcast(second) error = %v", err)
+	}
+
+	cookie := login(t, ui)
+	response := serve(t, ui, http.MethodGet, "/broadcasts", "", cookie, "")
+	body := response.Body.String()
+	if response.Code != http.StatusOK {
+		t.Fatalf("GET /broadcasts = %d, want %d", response.Code, http.StatusOK)
+	}
+	if !strings.Contains(body, "官方已驗證") || !strings.Contains(body, "Updated policy") ||
+		!strings.Contains(body, "已被取代") || !strings.Contains(body, "&lt;script&gt;") {
+		t.Fatalf("broadcast page did not show verified and safely escaped messages")
+	}
+	if strings.Contains(body, "<script>alert(1)</script>") {
+		t.Fatal("broadcast content was rendered as active HTML")
+	}
+}
+
+func TestUIRejectsNonLoopbackHostAndBind(t *testing.T) {
+	ui, _ := newTestServer(t)
+	request := httptest.NewRequest(http.MethodGet, "/login", nil)
+	request.Host = "attacker.example"
+	response := httptest.NewRecorder()
+	ui.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("request with non-loopback Host = %d, want %d", response.Code, http.StatusForbidden)
+	}
+	if err := ui.ListenAndServe("0.0.0.0:8080"); !errors.Is(err, ErrNonLoopback) {
+		t.Fatalf("ListenAndServe(non-loopback) error = %v, want ErrNonLoopback", err)
+	}
+}
+
+func TestLoginRequiresCSRFAndSameOrigin(t *testing.T) {
+	ui, _ := newTestServer(t)
+	loginPage := serve(t, ui, http.MethodGet, "/login", "", nil, "")
+	cookie := loginPage.Result().Cookies()[0]
+	response := serve(t, ui, http.MethodPost, "/login", "pin=123456", cookie, "application/x-www-form-urlencoded")
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("login without CSRF token and Origin = %d, want %d", response.Code, http.StatusForbidden)
+	}
+}
+
+func TestLoginAcceptsOpaqueOriginOnlyForSameOriginNavigation(t *testing.T) {
+	ui, _ := newTestServer(t)
+	loginPage := serve(t, ui, http.MethodGet, "/login", "", nil, "")
+	csrf := extractCSRF(t, loginPage.Body.String())
+	cookie := loginPage.Result().Cookies()[0]
+	form := url.Values{"csrf": {csrf}, "pin": {"123456"}}
+	request := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
+	request.Host = "127.0.0.1"
+	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	request.Header.Set("Origin", "null")
+	request.Header.Set("Sec-Fetch-Site", "same-origin")
+	request.AddCookie(cookie)
+	response := httptest.NewRecorder()
+	ui.ServeHTTP(response, request)
+	if response.Code != http.StatusSeeOther {
+		t.Fatalf("same-origin opaque-Origin login = %d, want redirect; body %s", response.Code, response.Body.String())
+	}
+}
+
+func newTestServer(t *testing.T) (*Server, *storage.Store) {
+	t.Helper()
+	store, err := storage.Open(context.Background(), ":memory:")
+	if err != nil {
+		t.Fatalf("storage.Open() error = %v", err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("Store.Close() error = %v", err)
+		}
+	})
+	ui, err := New(Config{PIN: "123456", Store: store})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	return ui, store
+}
+
+func login(t *testing.T, ui *Server) *http.Cookie {
+	t.Helper()
+	loginPage := serve(t, ui, http.MethodGet, "/login", "", nil, "")
+	if loginPage.Code != http.StatusOK {
+		t.Fatalf("GET /login = %d, want %d", loginPage.Code, http.StatusOK)
+	}
+	csrf := extractCSRF(t, loginPage.Body.String())
+	cookies := loginPage.Result().Cookies()
+	if len(cookies) != 1 {
+		t.Fatalf("GET /login returned %d cookies, want 1", len(cookies))
+	}
+	form := url.Values{"csrf": {csrf}, "pin": {"123456"}}
+	response := serve(t, ui, http.MethodPost, "/login", form.Encode(), cookies[0], "application/x-www-form-urlencoded")
+	if response.Code != http.StatusSeeOther {
+		t.Fatalf("POST /login = %d, want redirect; body %s", response.Code, response.Body.String())
+	}
+	authenticatedCookies := response.Result().Cookies()
+	if len(authenticatedCookies) != 1 {
+		t.Fatalf("successful login returned %d cookies, want 1", len(authenticatedCookies))
+	}
+	return authenticatedCookies[0]
+}
+
+func serve(t *testing.T, ui *Server, method, path, body string, cookie *http.Cookie, contentType string) *httptest.ResponseRecorder {
+	t.Helper()
+	request := httptest.NewRequest(method, path, strings.NewReader(body))
+	request.Host = "127.0.0.1"
+	if contentType != "" {
+		request.Header.Set("Content-Type", contentType)
+	}
+	if method == http.MethodPost {
+		request.Header.Set("Origin", "http://127.0.0.1")
+	}
+	if cookie != nil {
+		request.AddCookie(cookie)
+	}
+	response := httptest.NewRecorder()
+	ui.ServeHTTP(response, request)
+	return response
+}
+
+func extractCSRF(t *testing.T, body string) string {
+	t.Helper()
+	match := csrfInputPattern.FindStringSubmatch(body)
+	if len(match) != 2 {
+		t.Fatal("page did not contain a CSRF token")
+	}
+	return match[1]
+}
+
+func testEnvelope(id framing.UUID, sequence uint64, created, expires time.Time, body []byte) framing.Envelope {
+	return framing.Envelope{
+		MsgID:         id,
+		ThreadID:      "public-policy",
+		Track:         framing.TrackPublicBroadcast,
+		CipherSuiteID: framing.CipherSuiteV1ClassicalSMIME,
+		Seq:           sequence,
+		CreatedAt:     created,
+		ExpiresAt:     expires,
+		SenderID:      "test-authority",
+		Body:          body,
+	}
+}
