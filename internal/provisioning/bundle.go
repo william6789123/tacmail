@@ -21,9 +21,11 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/mail"
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
@@ -51,14 +53,15 @@ var (
 )
 
 type BundleV2 struct {
-	Version         int             `json:"version"`
-	NodeID          string          `json:"node_id"`
-	Classical       ClassicalBundle `json:"classical"`
-	PQCIdentity     PQCIdentity     `json:"pqc_identity"`
-	TrustStore      []TrustEntry    `json:"trust_store"`
-	MixnetDirectory MixnetDirectory `json:"mixnet_directory"`
-	Policy          BundlePolicy    `json:"policy"`
-	Uplinks         []Uplink        `json:"uplinks"`
+	Version          int             `json:"version"`
+	NodeID           string          `json:"node_id"`
+	Classical        ClassicalBundle `json:"classical"`
+	PQCIdentity      PQCIdentity     `json:"pqc_identity"`
+	MixnetPrivateB64 string          `json:"mixnet_private_key_b64"`
+	TrustStore       []TrustEntry    `json:"trust_store"`
+	MixnetDirectory  MixnetDirectory `json:"mixnet_directory"`
+	Policy           BundlePolicy    `json:"policy"`
+	Uplinks          []Uplink        `json:"uplinks"`
 }
 
 type ClassicalBundle struct {
@@ -76,9 +79,10 @@ type PQCIdentity struct {
 }
 
 type TrustEntry struct {
-	NodeID      string                     `json:"node_id"`
-	Fingerprint string                     `json:"fingerprint"`
-	PublicKey   cryptocore.HybridPublicKey `json:"public_key"`
+	NodeID        string                     `json:"node_id"`
+	Fingerprint   string                     `json:"fingerprint"`
+	PublicKey     cryptocore.HybridPublicKey `json:"public_key"`
+	SignerCertPEM string                     `json:"signer_cert_pem"`
 }
 
 type MixnetDirectory struct {
@@ -89,12 +93,14 @@ type MixnetDirectory struct {
 type MixNode struct {
 	NodeID          string `json:"node_id"`
 	Address         string `json:"address"`
+	Recipient       string `json:"recipient"`
 	X25519PublicB64 string `json:"x25519_pub_b64"`
 }
 
 type Endpoint struct {
-	NodeID string `json:"node_id"`
-	URL    string `json:"url"`
+	NodeID    string `json:"node_id"`
+	URL       string `json:"url"`
+	Recipient string `json:"recipient"`
 }
 
 type BundlePolicy struct {
@@ -105,9 +111,12 @@ type BundlePolicy struct {
 }
 
 type Uplink struct {
-	ID        string `json:"id"`
-	Address   string `json:"address"`
-	Transport string `json:"transport"`
+	ID          string `json:"id"`
+	Address     string `json:"address"`
+	Transport   string `json:"transport"`
+	RouteDomain string `json:"route_domain"`
+	Username    string `json:"username,omitempty"`
+	Password    string `json:"password,omitempty"`
 }
 
 func GeneratePQCIdentity() (PQCIdentity, cryptocore.HybridPublicKey, string, error) {
@@ -199,11 +208,22 @@ func (bundle BundleV2) Validate() error {
 	if _, err := bundle.PQCIdentity.Validate(); err != nil {
 		return fail("PQC identity is invalid")
 	}
-	if err := validateTrustStore(bundle.TrustStore); err != nil {
+	pki, _, err := offlinePKIFromCertificates(
+		caCerts,
+		crls,
+		time.Duration(bundle.Policy.ClockSkewSeconds)*time.Second,
+	)
+	if err != nil {
+		return fail("offline PKI is invalid")
+	}
+	if err := validateTrustStore(bundle.TrustStore, pki); err != nil {
 		return fail("trust store is invalid")
 	}
-	if err := validateMixnetDirectory(bundle.MixnetDirectory); err != nil {
+	if err := validateMixnetDirectory(bundle.MixnetDirectory, bundle.NodeID); err != nil {
 		return fail("Mixnet directory is invalid")
+	}
+	if err := validateMixnetIdentity(bundle); err != nil {
+		return fail("local Mixnet identity is invalid")
 	}
 	if err := validateUplinks(bundle.Uplinks); err != nil {
 		return fail("uplink directory is invalid")
@@ -439,6 +459,14 @@ func ImportBundleFile(path string, encrypted, pin []byte) error {
 func clearBundleSecrets(bundle *BundleV2) {
 	bundle.Classical.UserKeyPEM = ""
 	bundle.PQCIdentity = PQCIdentity{}
+	bundle.MixnetPrivateB64 = ""
+}
+
+func ClearBundleSecrets(bundle *BundleV2) {
+	if bundle == nil {
+		return
+	}
+	clearBundleSecrets(bundle)
 }
 
 func (identity PQCIdentity) PublicFingerprint() (string, error) {
@@ -466,21 +494,11 @@ func validateClassical(bundle BundleV2, leaf *x509.Certificate, caCerts []*x509.
 	if err != nil || !bytes.Equal(certPublic, keyPublic) {
 		return fmt.Errorf("%w: user certificate and private key do not match", ErrInvalidBundle)
 	}
-	var roots, intermediates []*x509.Certificate
-	for _, cert := range caCerts {
-		if !cert.IsCA {
-			return fmt.Errorf("%w: CA bundle contains a non-CA certificate", ErrInvalidBundle)
-		}
-		if cert.CheckSignatureFrom(cert) == nil {
-			roots = append(roots, cert)
-		} else {
-			intermediates = append(intermediates, cert)
-		}
-	}
-	pki, err := cryptocore.NewOfflinePKI(cryptocore.OfflinePKIConfig{
-		Roots: roots, Intermediates: intermediates, CRLs: crls,
-		ClockSkewTolerance: time.Duration(bundle.Policy.ClockSkewSeconds) * time.Second,
-	})
+	pki, _, err := offlinePKIFromCertificates(
+		caCerts,
+		crls,
+		time.Duration(bundle.Policy.ClockSkewSeconds)*time.Second,
+	)
 	if err != nil {
 		return fmt.Errorf("create offline PKI verifier: %w", err)
 	}
@@ -490,8 +508,99 @@ func validateClassical(bundle BundleV2, leaf *x509.Certificate, caCerts []*x509.
 	return nil
 }
 
-func validateTrustStore(entries []TrustEntry) error {
-	if len(entries) == 0 {
+func offlinePKIFromCertificates(
+	caCerts []*x509.Certificate,
+	crls []*x509.RevocationList,
+	clockSkewTolerance time.Duration,
+) (*cryptocore.OfflinePKI, []*x509.Certificate, error) {
+	var roots, intermediates []*x509.Certificate
+	for _, cert := range caCerts {
+		if !cert.IsCA {
+			return nil, nil, fmt.Errorf("%w: CA bundle contains a non-CA certificate", ErrInvalidBundle)
+		}
+		if cert.CheckSignatureFrom(cert) == nil {
+			roots = append(roots, cert)
+		} else {
+			intermediates = append(intermediates, cert)
+		}
+	}
+	pki, err := cryptocore.NewOfflinePKI(cryptocore.OfflinePKIConfig{
+		Roots:              roots,
+		Intermediates:      intermediates,
+		CRLs:               crls,
+		ClockSkewTolerance: clockSkewTolerance,
+	})
+	return pki, intermediates, err
+}
+
+func BuildHybridProvider(bundle BundleV2) (*cryptocore.HybridProvider, error) {
+	provider, _, err := BuildHybridRuntime(bundle)
+	return provider, err
+}
+
+func BuildHybridRuntime(bundle BundleV2) (*cryptocore.HybridProvider, *cryptocore.OfflinePKI, error) {
+	if err := bundle.Validate(); err != nil {
+		return nil, nil, err
+	}
+	certificates, err := parseCertificatePEM([]byte(bundle.Classical.UserCertPEM))
+	if err != nil || len(certificates) != 1 {
+		return nil, nil, ErrInvalidBundle
+	}
+	caCertificates, err := parseCertificatePEM([]byte(bundle.Classical.CABundlePEM))
+	if err != nil {
+		return nil, nil, ErrInvalidBundle
+	}
+	crls, err := parseCRLs([]byte(bundle.Classical.InitialCRLPEM))
+	if err != nil {
+		return nil, nil, ErrInvalidBundle
+	}
+	pki, intermediates, err := offlinePKIFromCertificates(
+		caCertificates,
+		crls,
+		time.Duration(bundle.Policy.ClockSkewSeconds)*time.Second,
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create bundle offline PKI: %w", err)
+	}
+	trust, err := cryptocore.NewTrustStore(pki)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create bundle trust store: %w", err)
+	}
+	for _, entry := range bundle.TrustStore {
+		peerCertificates, err := parseCertificatePEM([]byte(entry.SignerCertPEM))
+		if err != nil || len(peerCertificates) != 1 {
+			return nil, nil, ErrInvalidBundle
+		}
+		if _, err := trust.AddHybridKey(entry.PublicKey, peerCertificates[0]); err != nil {
+			return nil, nil, fmt.Errorf("load trusted peer certificate: %w", err)
+		}
+	}
+	privateKey, err := parsePrivateKeyPEM([]byte(bundle.Classical.UserKeyPEM))
+	if err != nil {
+		return nil, nil, ErrInvalidBundle
+	}
+	keyPair, err := bundle.PQCIdentity.HybridKeyPair()
+	if err != nil {
+		return nil, nil, err
+	}
+	provider, err := cryptocore.NewHybridProvider(
+		keyPair,
+		cryptocore.ClassicalIdentity{
+			Certificate: certificates[0],
+			PrivateKey:  privateKey,
+			Chain:       intermediates,
+		},
+		trust,
+		cryptocore.Policy{RequireHybridPQC: true},
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create hybrid provider from bundle: %w", err)
+	}
+	return provider, pki, nil
+}
+
+func validateTrustStore(entries []TrustEntry, pki *cryptocore.OfflinePKI) error {
+	if len(entries) == 0 || pki == nil {
 		return ErrInvalidBundle
 	}
 	seen := make(map[string]struct{}, len(entries))
@@ -505,6 +614,17 @@ func validateTrustStore(entries []TrustEntry) error {
 			return ErrInvalidBundle
 		}
 		if err := entry.PublicKey.Validate(); err != nil {
+			return ErrInvalidBundle
+		}
+		certificates, err := parseCertificatePEM([]byte(entry.SignerCertPEM))
+		if err != nil || len(certificates) != 1 {
+			return ErrInvalidBundle
+		}
+		if err := pki.VerifyCertificate(
+			certificates[0],
+			nil,
+			[]x509.ExtKeyUsage{x509.ExtKeyUsageEmailProtection},
+		); err != nil {
 			return ErrInvalidBundle
 		}
 		expected := entry.PublicKey.Fingerprint()
@@ -523,14 +643,20 @@ func validateTrustStore(entries []TrustEntry) error {
 	return nil
 }
 
-func validateMixnetDirectory(directory MixnetDirectory) error {
-	if len(directory.Nodes) < 3 || len(directory.Nodes) > 5 || len(directory.DeadDrops) == 0 {
+func validateMixnetDirectory(directory MixnetDirectory, localNodeID string) error {
+	if len(directory.Nodes) < 4 || len(directory.Nodes) > 6 || len(directory.DeadDrops) == 0 {
 		return ErrInvalidBundle
 	}
 	seen := make(map[string]struct{}, len(directory.Nodes))
+	seenAddresses := make(map[string]struct{}, len(directory.Nodes))
+	seenRecipients := make(map[string]struct{}, len(directory.Nodes)+len(directory.DeadDrops))
+	remoteNodes := 0
 	for _, node := range directory.Nodes {
 		if !validIdentifier(node.NodeID) {
 			return ErrInvalidBundle
+		}
+		if node.NodeID != localNodeID {
+			remoteNodes++
 		}
 		if _, ok := seen[node.NodeID]; ok {
 			return ErrInvalidBundle
@@ -539,6 +665,19 @@ func validateMixnetDirectory(directory MixnetDirectory) error {
 		if !validHostPort(node.Address) {
 			return ErrInvalidBundle
 		}
+		if _, ok := seenAddresses[node.Address]; ok {
+			return ErrInvalidBundle
+		}
+		seenAddresses[node.Address] = struct{}{}
+		recipient, err := mail.ParseAddress(node.Recipient)
+		if err != nil || recipient.Address != node.Recipient || strings.ContainsAny(node.Recipient, "\r\n") {
+			return ErrInvalidBundle
+		}
+		recipientKey := strings.ToLower(recipient.Address)
+		if _, ok := seenRecipients[recipientKey]; ok {
+			return ErrInvalidBundle
+		}
+		seenRecipients[recipientKey] = struct{}{}
 		public, err := base64.StdEncoding.Strict().DecodeString(node.X25519PublicB64)
 		if err != nil || len(public) != 32 {
 			return ErrInvalidBundle
@@ -547,20 +686,67 @@ func validateMixnetDirectory(directory MixnetDirectory) error {
 			return ErrInvalidBundle
 		}
 	}
+	if remoteNodes < 3 || remoteNodes > 5 {
+		return ErrInvalidBundle
+	}
 	seen = make(map[string]struct{}, len(directory.DeadDrops))
 	for _, endpoint := range directory.DeadDrops {
 		parsed, err := url.Parse(endpoint.URL)
-		if !validIdentifier(endpoint.NodeID) || err != nil ||
-			(parsed.Scheme != "https" && parsed.Scheme != "smtps") || parsed.Host == "" ||
-			parsed.User != nil || parsed.Fragment != "" {
+		if err != nil || parsed == nil {
+			return ErrInvalidBundle
+		}
+		mailbox, mailboxErr := mail.ParseAddress(endpoint.Recipient)
+		host, port, hostErr := net.SplitHostPort(parsed.Host)
+		if !validIdentifier(endpoint.NodeID) ||
+			parsed.Scheme != "smtps" || host == "" || hostErr != nil || port != "465" ||
+			parsed.User != nil || parsed.Fragment != "" || mailboxErr != nil ||
+			mailbox.Address != endpoint.Recipient || strings.ContainsAny(endpoint.Recipient, "\r\n") {
 			return ErrInvalidBundle
 		}
 		if _, ok := seen[endpoint.NodeID]; ok {
 			return ErrInvalidBundle
 		}
 		seen[endpoint.NodeID] = struct{}{}
+		recipientKey := strings.ToLower(mailbox.Address)
+		if _, ok := seenRecipients[recipientKey]; ok {
+			return ErrInvalidBundle
+		}
+		seenRecipients[recipientKey] = struct{}{}
 	}
 	return nil
+}
+
+func validateMixnetIdentity(bundle BundleV2) error {
+	privateBytes, err := base64.StdEncoding.Strict().DecodeString(bundle.MixnetPrivateB64)
+	if err != nil || len(privateBytes) != 32 {
+		zero(privateBytes)
+		return ErrInvalidBundle
+	}
+	defer zero(privateBytes)
+	privateKey, err := ecdh.X25519().NewPrivateKey(privateBytes)
+	if err != nil {
+		return ErrInvalidBundle
+	}
+	var localNode *MixNode
+	for index := range bundle.MixnetDirectory.Nodes {
+		if bundle.MixnetDirectory.Nodes[index].NodeID == bundle.NodeID {
+			localNode = &bundle.MixnetDirectory.Nodes[index]
+			break
+		}
+	}
+	if localNode == nil {
+		return ErrInvalidBundle
+	}
+	publicBytes, err := base64.StdEncoding.Strict().DecodeString(localNode.X25519PublicB64)
+	if err != nil || subtle.ConstantTimeCompare(publicBytes, privateKey.PublicKey().Bytes()) != 1 {
+		return ErrInvalidBundle
+	}
+	for _, endpoint := range bundle.MixnetDirectory.DeadDrops {
+		if endpoint.NodeID == bundle.NodeID {
+			return nil
+		}
+	}
+	return ErrInvalidBundle
 }
 
 func validatePolicy(policy BundlePolicy) error {
@@ -609,6 +795,15 @@ func validateUplinks(uplinks []Uplink) error {
 				return ErrInvalidBundle
 			}
 		default:
+			return ErrInvalidBundle
+		}
+		route, err := mail.ParseAddress("route@" + uplink.RouteDomain)
+		if err != nil || route.Address != "route@"+uplink.RouteDomain ||
+			uplink.RouteDomain == "" || strings.ContainsAny(uplink.RouteDomain, "\r\n <>") {
+			return ErrInvalidBundle
+		}
+		if (uplink.Username == "") != (uplink.Password == "") ||
+			strings.ContainsAny(uplink.Username+uplink.Password, "\r\n") {
 			return ErrInvalidBundle
 		}
 	}

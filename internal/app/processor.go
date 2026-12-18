@@ -46,6 +46,11 @@ type privateRelayStore interface {
 	CommitPrivateRelay(context.Context, framing.Envelope) error
 }
 
+type DeadDropQueue interface {
+	ListDeadDrop(context.Context, int) ([]storage.DeadDropEntry, error)
+	DeleteDeadDrop(context.Context, int64) error
+}
+
 // PrivateRelayPayload is the compact inner representation signed and encrypted
 // for a private-relay message.
 type PrivateRelayPayload struct {
@@ -239,7 +244,71 @@ func (p *Processor) ProcessDeadDrop(ctx context.Context, entry storage.DeadDropE
 	return p.ProcessPrivateRelay(ctx, packet, entry.Packet)
 }
 
+func (p *Processor) DrainDeadDrop(ctx context.Context, queue DeadDropQueue, limit int) (int, error) {
+	if p == nil || queue == nil || ctx == nil || limit <= 0 {
+		return 0, ErrProcessorUnavailable
+	}
+	entries, err := queue.ListDeadDrop(ctx, limit)
+	if err != nil {
+		return 0, fmt.Errorf("list Dead Drop entries: %w", err)
+	}
+	processed := 0
+	for _, entry := range entries {
+		_, processErr := p.ProcessDeadDrop(ctx, entry)
+		if processErr != nil {
+			var quarantined *QuarantinedError
+			if !errors.As(processErr, &quarantined) {
+				return processed, processErr
+			}
+		}
+		if err := queue.DeleteDeadDrop(ctx, entry.ID); err != nil {
+			return processed, fmt.Errorf("delete processed Dead Drop entry: %w", err)
+		}
+		processed++
+	}
+	return processed, nil
+}
+
+func (p *Processor) RunDeadDropWorker(
+	ctx context.Context,
+	queue DeadDropQueue,
+	limit int,
+	interval time.Duration,
+) error {
+	if ctx == nil || queue == nil || limit <= 0 || interval <= 0 {
+		return ErrProcessorUnavailable
+	}
+	if _, err := p.DrainDeadDrop(ctx, queue, limit); err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if _, err := p.DrainDeadDrop(ctx, queue, limit); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return err
+			}
+		}
+	}
+}
+
 func (p *Processor) QuarantineBroadcast(ctx context.Context, rawData []byte, cause error) error {
+	if err := p.QuarantineRelay(ctx, rawData, cause); err != nil {
+		return err
+	}
+	return &QuarantinedError{Cause: cause}
+}
+
+func (p *Processor) QuarantineRelay(ctx context.Context, rawData []byte, cause error) error {
 	if p == nil || p.store == nil {
 		return errors.Join(cause, ErrProcessorUnavailable)
 	}
@@ -251,7 +320,7 @@ func (p *Processor) QuarantineBroadcast(ctx context.Context, rawData []byte, cau
 	if _, err := p.store.AddQuarantine(ctx, raw, cause.Error()); err != nil {
 		return errors.Join(cause, fmt.Errorf("store quarantined broadcast: %w", err))
 	}
-	return &QuarantinedError{Cause: cause}
+	return nil
 }
 
 func SealPrivateRelay(

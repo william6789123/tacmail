@@ -107,6 +107,90 @@ func TestPrivateRelaySealTrialDecryptAndCommit(t *testing.T) {
 	}
 }
 
+func TestDeadDropWorkerDeliversAndDeletesAcceptedEntry(t *testing.T) {
+	sender, recipient, recipientFingerprint := privateRelayProviders(t)
+	store := openPrivateRelayStore(t)
+	processor := newPrivateRelayProcessor(t, store, recipient)
+	envelope := privateEnvelope("cccccccc-cccc-4ccc-8ccc-cccccccccccc", 1)
+	packet, err := appcore.SealPrivateRelay(sender, recipientFingerprint, envelope)
+	if err != nil {
+		t.Fatalf("SealPrivateRelay() error = %v", err)
+	}
+	padded, err := relay.PadDeadDropPayload(packet)
+	if err != nil {
+		t.Fatalf("PadDeadDropPayload() error = %v", err)
+	}
+	if _, err := store.StoreDeadDrop(context.Background(), padded, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("StoreDeadDrop() error = %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	workerResult := make(chan error, 1)
+	go func() {
+		workerResult <- processor.RunDeadDropWorker(ctx, store, 8, time.Millisecond)
+	}()
+	defer cancel()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		if _, err := store.GetMessage(context.Background(), envelope.MsgID); err == nil {
+			break
+		}
+		select {
+		case err := <-workerResult:
+			t.Fatalf("RunDeadDropWorker() stopped early: %v", err)
+		case <-deadline:
+			t.Fatal("dead drop worker did not deliver the message before timeout")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	entries, err := store.ListDeadDrop(context.Background(), 8)
+	if err != nil {
+		t.Fatalf("ListDeadDrop() error = %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("dead drop entries remaining = %d, want 0", len(entries))
+	}
+	cancel()
+	select {
+	case err := <-workerResult:
+		if err != nil {
+			t.Fatalf("RunDeadDropWorker() error = %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("dead drop worker did not stop after cancellation")
+	}
+}
+
+func TestDeadDropDrainDiscardsNonRecipientPackets(t *testing.T) {
+	sender, _, recipientFingerprint := privateRelayProviders(t)
+	store := openPrivateRelayStore(t)
+	envelope := privateEnvelope("dddddddd-dddd-4ddd-8ddd-dddddddddddd", 1)
+	packet, err := appcore.SealPrivateRelay(sender, recipientFingerprint, envelope)
+	if err != nil {
+		t.Fatalf("SealPrivateRelay() error = %v", err)
+	}
+	padded, err := relay.PadDeadDropPayload(packet)
+	if err != nil {
+		t.Fatalf("PadDeadDropPayload() error = %v", err)
+	}
+	if _, err := store.StoreDeadDrop(context.Background(), padded, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("StoreDeadDrop() error = %v", err)
+	}
+	nonRecipient := newPrivateRelayProcessor(t, store, sender)
+	processed, err := nonRecipient.DrainDeadDrop(context.Background(), store, 8)
+	if err != nil || processed != 1 {
+		t.Fatalf("DrainDeadDrop(non-recipient) = (%d, %v), want silent discard", processed, err)
+	}
+	entries, err := store.ListDeadDrop(context.Background(), 8)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("ListDeadDrop() after discard = (%d entries, %v), want empty", len(entries), err)
+	}
+	if count, err := store.CountQuarantine(context.Background()); err != nil || count != 0 {
+		t.Fatalf("non-recipient quarantine count = (%d, %v), want 0", count, err)
+	}
+}
+
 func TestPrivateRelayQuarantinesInvalidSignatureAndMalformedPacket(t *testing.T) {
 	sender, recipient, recipientFingerprint := privateRelayProviders(t)
 	store := openPrivateRelayStore(t)

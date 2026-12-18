@@ -1,15 +1,17 @@
 # TACMAIL
 
-TACMAIL is a Go 1.27.5+ prototype for validating and delivering signed public
-broadcast messages. It also contains experimental private-relay cryptographic,
-fixed-size onion, Dead Drop storage, TLS SMTP egress, and multipath failover
-components.
+TACMAIL is a Go 1.27.5+ research prototype for validating signed public
+broadcast messages and exercising an experimental private-relay path. The
+prototype includes hybrid message sealing, fixed-size onion packets, batched
+MixNode forwarding, SMTP/mTLS ingress and egress, remote Dead Drop delivery,
+and `.resil v2` runtime activation.
 
-This repository is a software prototype, not a production communications
-service. The private-relay components are not yet wired into the node's
-network receiver, provisioning reload, or local UI. There is no end-to-end
-G2G anonymity or GPA-resistance guarantee. Do not send sensitive information
-through it.
+This is not a production communications service. In particular, relay batches
+are held in process memory and can be lost on restart; there is no cover-traffic
+scheduler, durable forwarding guarantee, remote Dead Drop pull protocol, or
+independently validated anonymity/GPA-resistance guarantee. Do not send
+classified, sensitive, or personal information through it. The GitHub Pages
+site is project information only; it does not deploy or operate node services.
 
 ## Checks
 
@@ -28,14 +30,22 @@ The public-broadcast-only network degradation exercise is documented in
 
 The node starts a PIN-protected interface on `http://127.0.0.1:8080`. Set
 `TACMAIL_LOCAL_PIN` to a 6-12 digit PIN before running `go run ./cmd/node`.
-The optional `TACMAIL_DB_DSN` setting defaults to `file:tacmail.db`.
-The interface shows stored, verified public broadcasts and aggregate local
-queue/quarantine counts. G2G sending is not enabled in the UI because node
-identity activation, relay receiver wiring, and the complete route lifecycle
-are not yet integrated. The optional
-`TACMAIL_BUNDLE_PATH` setting defaults to `tacmail.resil`; an authenticated
-local page can validate and store an encrypted `.resil` package with mode 0600.
-Package import does not hot-reload identity or activate G2G services.
+`TACMAIL_DB_DSN` defaults to `file:tacmail.db`; `TACMAIL_BUNDLE_PATH` defaults
+to `tacmail.resil`. An authenticated local page can import an encrypted
+`.resil v2` package, validate it, store it with mode 0600, and activate the
+experimental G2G queue and runtime. Activation requires a valid bundle and a
+private SMTP ingress certificate configuration.
+
+Configure ingress with `TACMAIL_RELAY_LISTEN`, `TACMAIL_RELAY_TLS_CERT`, and
+`TACMAIL_RELAY_TLS_KEY`. `TACMAIL_RELAY_TLS_MODE` is `implicit` (default,
+port 465) or `starttls` (port 587). Ingress enforces client certificate chain,
+EmailProtection EKU, and CRL validation from the offline bundle. Protect the
+bind address with host firewall policy; do not expose it to untrusted networks.
+MixNode and Dead Drop entries need distinct SMTP envelope recipients; the
+configured smart host must statically route each recipient to the corresponding
+node's private SMTP ingress. Dead Drop entries also specify an
+`smtps://host:465/...` endpoint. Remote Dead Drop packets are delivered through
+configured uplinks and stored locally by the receiving node.
 
 Headquarters can create an encrypted package with:
 
@@ -48,7 +58,9 @@ go run ./cmd/provision create --node-id gov-01 --cert user.crt --key user.key \
 
 The CLI reads its 6-12 digit package PIN without terminal echo, validates the
 offline certificate chain and CRLs before encrypting, and refuses to overwrite
-an existing output file.
+an existing output file. The Mixnet directory must use unique node addresses
+and distinct SMTP recipients for all relay and Dead Drop entries. Each node's
+generated Mixnet public key must be distributed to peer bundles.
 
 ## Project information site
 

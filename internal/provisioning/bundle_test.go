@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"os"
@@ -21,7 +22,7 @@ import (
 )
 
 func TestBundleSealOpenRestoresHybridIdentityAndDirectory(t *testing.T) {
-	bundle, chain := makeTestBundle(t)
+	bundle, _ := makeTestBundle(t)
 	wantFingerprint, err := bundle.PQCIdentity.PublicFingerprint()
 	if err != nil {
 		t.Fatalf("PublicFingerprint() error = %v", err)
@@ -46,32 +47,14 @@ func TestBundleSealOpenRestoresHybridIdentityAndDirectory(t *testing.T) {
 	if gotFingerprint != wantFingerprint {
 		t.Fatalf("restored fingerprint = %q, want %q", gotFingerprint, wantFingerprint)
 	}
-	if len(opened.MixnetDirectory.Nodes) != 3 || len(opened.MixnetDirectory.DeadDrops) != 1 {
+	if len(opened.MixnetDirectory.Nodes) != 4 || len(opened.MixnetDirectory.DeadDrops) != 1 {
 		t.Fatalf("restored Mixnet directory counts = %d nodes, %d dead drops",
 			len(opened.MixnetDirectory.Nodes), len(opened.MixnetDirectory.DeadDrops))
 	}
 
-	keyPair, err := opened.PQCIdentity.HybridKeyPair()
+	provider, err := BuildHybridProvider(opened)
 	if err != nil {
-		t.Fatalf("HybridKeyPair() error = %v", err)
-	}
-	offlinePKI, err := cryptocore.LoadOfflinePKI(
-		[]byte(bundle.Classical.CABundlePEM), nil,
-		[]byte(bundle.Classical.InitialCRLPEM), 2*time.Minute,
-	)
-	if err != nil {
-		t.Fatalf("LoadOfflinePKI() error = %v", err)
-	}
-	trust, err := cryptocore.NewTrustStore(offlinePKI)
-	if err != nil {
-		t.Fatalf("NewTrustStore() error = %v", err)
-	}
-	if _, err := trust.AddHybridKey(keyPair.Public, chain.LeafCertificate); err != nil {
-		t.Fatalf("AddHybridKey() error = %v", err)
-	}
-	provider, err := cryptocore.NewHybridProvider(keyPair, chain.ClassicalIdentity(), trust, cryptocore.Policy{RequireHybridPQC: true})
-	if err != nil {
-		t.Fatalf("NewHybridProvider() error = %v", err)
+		t.Fatalf("BuildHybridProvider() error = %v", err)
 	}
 	message := []byte("verified offline bundle")
 	signature, err := provider.SignBroadcast(message)
@@ -80,6 +63,29 @@ func TestBundleSealOpenRestoresHybridIdentityAndDirectory(t *testing.T) {
 	}
 	if err := provider.VerifyBroadcast(message, signature); err != nil {
 		t.Fatalf("VerifyBroadcast() error = %v", err)
+	}
+	g2gSignature, err := provider.SignG2G(message)
+	if err != nil {
+		t.Fatalf("SignG2G() error = %v", err)
+	}
+	if err := provider.VerifyG2G(message, g2gSignature); err != nil {
+		t.Fatalf("VerifyG2G() error = %v", err)
+	}
+	fingerprintBytes, err := hex.DecodeString(bundle.TrustStore[0].Fingerprint)
+	if err != nil {
+		t.Fatalf("DecodeString(peer fingerprint) error = %v", err)
+	}
+	fingerprint, err := cryptocore.FingerprintFromBytes(fingerprintBytes)
+	if err != nil {
+		t.Fatalf("FingerprintFromBytes() error = %v", err)
+	}
+	encrypted, err := provider.SealG2G(fingerprint, message)
+	if err != nil {
+		t.Fatalf("SealG2G() error = %v", err)
+	}
+	openedContent, err := provider.OpenG2G(encrypted)
+	if err != nil || !bytes.Equal(openedContent, message) {
+		t.Fatalf("OpenG2G() = (%q, %v), want original payload", openedContent, err)
 	}
 
 	packet, err := mixnet.NewFixedPacket([]byte("synthetic onboarding test"))
@@ -131,6 +137,37 @@ func TestBundleRejectsCorruptSeedAndInvalidDirectory(t *testing.T) {
 	bundle.MixnetDirectory.Nodes = bundle.MixnetDirectory.Nodes[:2]
 	if err := bundle.Validate(); !errors.Is(err, ErrInvalidBundle) {
 		t.Fatalf("Validate(short Mixnet directory) error = %v, want ErrInvalidBundle", err)
+	}
+	bundle, _ = makeTestBundle(t)
+	bundle.MixnetDirectory.Nodes[1].Address = bundle.MixnetDirectory.Nodes[0].Address
+	if err := bundle.Validate(); !errors.Is(err, ErrInvalidBundle) {
+		t.Fatalf("Validate(duplicate Mixnet address) error = %v, want ErrInvalidBundle", err)
+	}
+	bundle, _ = makeTestBundle(t)
+	bundle.MixnetDirectory.DeadDrops = append(bundle.MixnetDirectory.DeadDrops, Endpoint{
+		NodeID: "gov-02", URL: "smtps://other-drop.invalid:465/inbox",
+		Recipient: bundle.MixnetDirectory.DeadDrops[0].Recipient,
+	})
+	if err := bundle.Validate(); !errors.Is(err, ErrInvalidBundle) {
+		t.Fatalf("Validate(duplicate Dead Drop recipient) error = %v, want ErrInvalidBundle", err)
+	}
+}
+
+func TestBundleRejectsUnboundPeerCertificateAndMixnetKey(t *testing.T) {
+	bundle, _ := makeTestBundle(t)
+	bundle.TrustStore[0].SignerCertPEM = "not a certificate"
+	if err := bundle.Validate(); !errors.Is(err, ErrInvalidBundle) {
+		t.Fatalf("Validate(unbound peer certificate) error = %v, want ErrInvalidBundle", err)
+	}
+
+	bundle, _ = makeTestBundle(t)
+	otherKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey() error = %v", err)
+	}
+	bundle.MixnetPrivateB64 = base64.StdEncoding.EncodeToString(otherKey.Bytes())
+	if err := bundle.Validate(); !errors.Is(err, ErrInvalidBundle) {
+		t.Fatalf("Validate(mismatched Mixnet key) error = %v, want ErrInvalidBundle", err)
 	}
 }
 
@@ -188,16 +225,32 @@ func makeTestBundle(t *testing.T) (BundleV2, *testpki.Chain) {
 	if err != nil {
 		t.Fatalf("GeneratePQCIdentity() error = %v", err)
 	}
-	trustEntry := TrustEntry{NodeID: "hq-01", Fingerprint: fingerprint, PublicKey: publicKey}
-	mixNodes := make([]MixNode, 3)
+	trustEntry := TrustEntry{
+		NodeID: "hq-01", Fingerprint: fingerprint, PublicKey: publicKey,
+		SignerCertPEM: string(certPEM),
+	}
+	mixnetPrivate, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate local Mixnet X25519 key: %v", err)
+	}
+	mixNodes := make([]MixNode, 4)
 	for i := range mixNodes {
-		private, err := ecdh.X25519().GenerateKey(rand.Reader)
-		if err != nil {
-			t.Fatalf("generate Mixnet X25519 key: %v", err)
+		var public []byte
+		nodeID := "mix-" + strconv.Itoa(i)
+		if i == 0 {
+			nodeID = "gov-01"
+			public = mixnetPrivate.PublicKey().Bytes()
+		} else {
+			private, err := ecdh.X25519().GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatalf("generate Mixnet X25519 key: %v", err)
+			}
+			public = private.PublicKey().Bytes()
 		}
 		mixNodes[i] = MixNode{
-			NodeID: "mix-" + strconv.Itoa(i+1), Address: "mix.invalid:9443",
-			X25519PublicB64: base64.StdEncoding.EncodeToString(private.PublicKey().Bytes()),
+			NodeID: nodeID, Address: "mix-" + strconv.Itoa(i) + ".invalid:9443",
+			Recipient:       "relay-" + strconv.Itoa(i) + "@routes.invalid",
+			X25519PublicB64: base64.StdEncoding.EncodeToString(public),
 		}
 	}
 	return BundleV2{
@@ -207,11 +260,14 @@ func makeTestBundle(t *testing.T) (BundleV2, *testpki.Chain) {
 			CABundlePEM:   string(append(rootPEM, intermediatePEM...)),
 			InitialCRLPEM: string(chain.CRLPEM()),
 		},
-		PQCIdentity: pqcIdentity,
-		TrustStore:  []TrustEntry{trustEntry},
+		PQCIdentity:      pqcIdentity,
+		MixnetPrivateB64: base64.StdEncoding.EncodeToString(mixnetPrivate.Bytes()),
+		TrustStore:       []TrustEntry{trustEntry},
 		MixnetDirectory: MixnetDirectory{
-			Nodes:     mixNodes,
-			DeadDrops: []Endpoint{{NodeID: "drop-01", URL: "https://drop.invalid/inbox"}},
+			Nodes: mixNodes,
+			DeadDrops: []Endpoint{{
+				NodeID: "gov-01", URL: "smtps://drop.invalid:465/inbox", Recipient: "drop@routes.invalid",
+			}},
 		},
 		Policy: BundlePolicy{
 			MinCipherSuite: string(cryptocore.SuiteV2HybridPQC),
@@ -220,6 +276,9 @@ func makeTestBundle(t *testing.T) (BundleV2, *testpki.Chain) {
 			},
 			ClockSkewSeconds: 120, DefaultCoverTrafficMode: "standard",
 		},
-		Uplinks: []Uplink{{ID: "primary", Address: "relay.invalid:465", Transport: "smtps-465"}},
+		Uplinks: []Uplink{{
+			ID: "primary", Address: "relay.invalid:465", Transport: "smtps-465",
+			RouteDomain: "routes.invalid",
+		}},
 	}, chain
 }

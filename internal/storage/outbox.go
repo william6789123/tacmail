@@ -115,6 +115,42 @@ func (s *Store) ListOutbox(ctx context.Context, limit int) ([]OutboxItem, error)
 	return items, nil
 }
 
+func (s *Store) ListPendingOutbox(ctx context.Context, limit int) ([]OutboxItem, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("outbox limit must be positive")
+	}
+	db, err := s.database()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT id, msg_id, track, payload, retry_count, next_retry_at, status, created_at
+		 FROM outbox_queue
+		 WHERE status IN (?, ?)
+		 ORDER BY next_retry_at, id
+		 LIMIT ?`,
+		string(OutboxQueued),
+		string(OutboxRetrying),
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list pending outbox items: %w", err)
+	}
+	defer rows.Close()
+	items := make([]OutboxItem, 0)
+	for rows.Next() {
+		item, err := scanOutboxItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read pending outbox items: %w", err)
+	}
+	return items, nil
+}
+
 func (s *Store) CountOutbox(ctx context.Context) (int, error) {
 	db, err := s.database()
 	if err != nil {

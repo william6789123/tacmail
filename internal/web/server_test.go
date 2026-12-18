@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/william6789123/tacmail/internal/framing"
+	"github.com/william6789123/tacmail/internal/provisioning"
 	"github.com/william6789123/tacmail/internal/storage"
 )
 
@@ -135,20 +136,20 @@ func TestFiveIncorrectLoginPINsLockForFiveMinutes(t *testing.T) {
 	}
 }
 
-func TestG2GSendIsRejectedWithoutQueueing(t *testing.T) {
+func TestG2GSendIsRejectedUntilRuntimeIsActive(t *testing.T) {
 	ui, store := newTestServer(t)
 	cookie := login(t, ui)
 
 	page := serve(t, ui, http.MethodGet, "/g2g", "", cookie, "")
-	if !strings.Contains(page.Body.String(), "此功能尚未啟用") ||
+	if !strings.Contains(page.Body.String(), "身分與路由尚未啟用") ||
 		strings.Contains(page.Body.String(), "後量子加密保護中") {
 		t.Fatalf("G2G page did not clearly present the unavailable capability")
 	}
 	csrf := extractCSRF(t, page.Body.String())
 	form := url.Values{"csrf": {csrf}, "message": {"must not be queued"}}
 	response := serve(t, ui, http.MethodPost, "/g2g/send", form.Encode(), cookie, "application/x-www-form-urlencoded")
-	if response.Code != http.StatusNotImplemented {
-		t.Fatalf("POST /g2g/send = %d, want %d", response.Code, http.StatusNotImplemented)
+	if response.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /g2g/send = %d, want %d", response.Code, http.StatusServiceUnavailable)
 	}
 	if !strings.Contains(response.Body.String(), "未送出、未排隊且未保存") {
 		t.Fatalf("G2G rejection did not state that the message was not processed")
@@ -159,6 +160,40 @@ func TestG2GSendIsRejectedWithoutQueueing(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf("outbox count = %d, want 0", count)
+	}
+}
+
+func TestActiveG2GRuntimeQueuesWithoutEchoingPlaintext(t *testing.T) {
+	store, err := storage.Open(context.Background(), ":memory:")
+	if err != nil {
+		t.Fatalf("storage.Open() error = %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	runtime := &testPrivateRelayRuntime{recipients: []string{"gov-02"}, messageID: "test-message-id"}
+	ui, err := New(Config{PIN: "123456", Store: store, PrivateRelay: runtime})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	cookie := login(t, ui)
+	page := serve(t, ui, http.MethodGet, "/g2g", "", cookie, "")
+	if !strings.Contains(page.Body.String(), "研究原型功能已啟用") ||
+		!strings.Contains(page.Body.String(), "gov-02") {
+		t.Fatal("active G2G form did not show the configured recipient")
+	}
+	form := url.Values{
+		"csrf":      {extractCSRF(t, page.Body.String())},
+		"recipient": {"gov-02"},
+		"message":   {"sensitive plaintext marker"},
+	}
+	response := serve(t, ui, http.MethodPost, "/g2g/send", form.Encode(), cookie, "application/x-www-form-urlencoded")
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), runtime.messageID) {
+		t.Fatalf("POST /g2g/send = %d, body %s", response.Code, response.Body.String())
+	}
+	if strings.Contains(response.Body.String(), "sensitive plaintext marker") {
+		t.Fatal("G2G response echoed plaintext")
+	}
+	if runtime.recipient != "gov-02" || runtime.body != "sensitive plaintext marker" {
+		t.Fatalf("queued request = (%q, %q)", runtime.recipient, runtime.body)
 	}
 }
 
@@ -378,4 +413,29 @@ func testEnvelope(id framing.UUID, sequence uint64, created, expires time.Time, 
 		SenderID:      "test-authority",
 		Body:          body,
 	}
+}
+
+type testPrivateRelayRuntime struct {
+	recipients []string
+	messageID  string
+	recipient  string
+	body       string
+	active     bool
+}
+
+func (r *testPrivateRelayRuntime) Active() bool { return true }
+
+func (r *testPrivateRelayRuntime) Recipients() []string { return r.recipients }
+
+func (r *testPrivateRelayRuntime) ForwardFailures() uint64 { return 0 }
+
+func (r *testPrivateRelayRuntime) Activate(provisioning.BundleV2) error {
+	r.active = true
+	return nil
+}
+
+func (r *testPrivateRelayRuntime) QueueG2G(_ context.Context, recipient string, body []byte) (string, error) {
+	r.recipient = recipient
+	r.body = string(body)
+	return r.messageID, nil
 }
