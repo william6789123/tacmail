@@ -1,0 +1,9 @@
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+coverage
+coverage.out
+*.test
+*.out

@@ -1,0 +1,15 @@
+services:
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.13.0
+    expose:
+      - "8474"
+      - "587"
+
+  resilience:
+    build:
+      context: ../..
+      dockerfile: tests/resilience/Dockerfile
+    environment:
+      TOXIPROXY_API_URL: http://toxiproxy:8474
+    depends_on:
+      - toxiproxy
