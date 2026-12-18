@@ -35,9 +35,9 @@
           <div class="status-icon" aria-hidden="true">✓</div>
           <p class="status-label">專案狀態</p>
           <h2>研究原型</h2>
-          <p>尚未提供正式通訊服務。此頁僅介紹目前程式範圍。</p>
+          <p>尚未提供正式通訊服務。此頁僅介紹研究原型，不會部署節點。</p>
           <div class="status-rule"></div>
-          <p class="status-foot">PUBLIC BROADCAST · LOCAL VALIDATION</p>
+          <p class="status-foot">PUBLIC BROADCAST · PRIVATE RELAY PROTOTYPE</p>
         </aside>
       </section>
 
@@ -66,13 +66,13 @@
         </div>
         <div class="scope-copy">
           <p>
-            本專案目前僅涵蓋公開公告的簽章驗證與受限 SMTP 傳遞。
-            它不是可部署的政府通訊平台，也不應用來傳送機密或個人資料。
+            本專案涵蓋公開公告驗證，並含實驗性的混網、mTLS SMTP 與 Dead Drop
+            程式流程。它不是可部署的政府通訊平台，也不應用來傳送機密或個人資料。
           </p>
           <ul>
-            <li>不提供 G2G 匿名路由或來源隱匿</li>
-            <li>不提供 Mixnet、Dead Drop 或固定封包大小保證</li>
-            <li>提供僅限本機的 PIN 登入介面，用於檢視已驗證公開公告；不提供訊息提交</li>
+            <li>中繼批次仍在程序記憶體，重啟可能遺失</li>
+            <li>未具備掩護流量排程或經獨立驗證的匿名/GPA 抵抗保證</li>
+            <li>GitHub Pages 僅發布資訊頁，不會部署或運行 Go 節點服務</li>
           </ul>
         </div>
       </section>

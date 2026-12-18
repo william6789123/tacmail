@@ -87,13 +87,17 @@ func NewPrivateRelaySMTPSender(config PrivateRelaySMTPConfig) (*PrivateRelaySMTP
 }
 
 func (s *PrivateRelaySMTPSender) SendPrivateRelay(ctx context.Context, packet []byte) error {
+	return s.sendPacket(ctx, packet, "application/vnd.resil.onion-packet")
+}
+
+func (s *PrivateRelaySMTPSender) sendPacket(ctx context.Context, packet []byte, mediaType string) error {
 	if s == nil {
 		return errors.New("transport: private relay sender is not initialized")
 	}
 	if ctx == nil {
 		return errors.New("transport: send context is required")
 	}
-	message, fromAddress, err := s.BuildMessage(packet)
+	message, fromAddress, err := s.buildMessage(packet, mediaType)
 	if err != nil {
 		return err
 	}
@@ -112,11 +116,19 @@ func (s *PrivateRelaySMTPSender) SendPrivateRelay(ctx context.Context, packet []
 }
 
 func (s *PrivateRelaySMTPSender) BuildMessage(packet []byte) ([]byte, string, error) {
+	return s.buildMessage(packet, "application/vnd.resil.onion-packet")
+}
+
+func (s *PrivateRelaySMTPSender) buildMessage(packet []byte, mediaType string) ([]byte, string, error) {
 	if s == nil {
 		return nil, "", errors.New("transport: private relay sender is not initialized")
 	}
 	if len(packet) != relay.PacketSize {
 		return nil, "", fmt.Errorf("transport: private relay packet must be exactly %d bytes", relay.PacketSize)
+	}
+	if mediaType != "application/vnd.resil.onion-packet" &&
+		mediaType != "application/vnd.resil.dead-drop-packet" {
+		return nil, "", errors.New("transport: unsupported private packet media type")
 	}
 	var routeCode [16]byte
 	if _, err := cryptorand.Read(routeCode[:]); err != nil {
@@ -129,7 +141,7 @@ func (s *PrivateRelaySMTPSender) BuildMessage(packet []byte) ([]byte, string, er
 	fromAddress := fmt.Sprintf("route-%x@%s", routeCode, s.config.RouteDomain)
 	headers := make(textproto.MIMEHeader)
 	headers.Set("Content-Transfer-Encoding", "base64")
-	headers.Set("Content-Type", `application/vnd.resil.onion-packet; name="packet.bin"`)
+	headers.Set("Content-Type", mediaType+`; name="packet.bin"`)
 	headers.Set("From", "<"+fromAddress+">")
 	headers.Set("Message-ID", fmt.Sprintf("<%x@%s>", messageID, s.config.RouteDomain))
 	headers.Set("MIME-Version", "1.0")
@@ -153,4 +165,23 @@ func (s *PrivateRelaySMTPSender) BuildMessage(packet []byte) ([]byte, string, er
 		return nil, "", errors.New("transport: private relay SMTP message exceeds configured size limit")
 	}
 	return message.Bytes(), fromAddress, nil
+}
+
+type DeadDropSMTPSender struct {
+	sender *PrivateRelaySMTPSender
+}
+
+func NewDeadDropSMTPSender(config PrivateRelaySMTPConfig) (*DeadDropSMTPSender, error) {
+	sender, err := NewPrivateRelaySMTPSender(config)
+	if err != nil {
+		return nil, err
+	}
+	return &DeadDropSMTPSender{sender: sender}, nil
+}
+
+func (s *DeadDropSMTPSender) SendPrivateRelay(ctx context.Context, packet []byte) error {
+	if s == nil || s.sender == nil {
+		return errors.New("transport: Dead Drop sender is not initialized")
+	}
+	return s.sender.sendPacket(ctx, packet, "application/vnd.resil.dead-drop-packet")
 }

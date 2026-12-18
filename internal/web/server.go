@@ -52,15 +52,25 @@ type DashboardStore interface {
 	CountQuarantine(context.Context) (int, error)
 }
 
+type PrivateRelayRuntime interface {
+	Active() bool
+	Recipients() []string
+	ForwardFailures() uint64
+	Activate(provisioning.BundleV2) error
+	QueueG2G(context.Context, string, []byte) (string, error)
+}
+
 type Config struct {
 	PIN              string
 	Store            DashboardStore
+	PrivateRelay     PrivateRelayRuntime
 	SessionTTL       time.Duration
 	ProvisioningPath string
 }
 
 type Server struct {
 	store            DashboardStore
+	privateRelay     PrivateRelayRuntime
 	provisioningPath string
 	pinSalt          []byte
 	pinDigest        []byte
@@ -90,6 +100,10 @@ type pageData struct {
 	QuarantineCount int
 	SetupComplete   bool
 	SetupEnabled    bool
+	G2GEnabled      bool
+	Recipients      []string
+	MessageID       string
+	ForwardFailures uint64
 }
 
 type announcement struct {
@@ -129,6 +143,7 @@ func New(config Config) (*Server, error) {
 
 	return &Server{
 		store:            config.Store,
+		privateRelay:     config.PrivateRelay,
 		provisioningPath: config.ProvisioningPath,
 		pinSalt:          salt,
 		pinDigest:        digest,
@@ -162,7 +177,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/g2g":
 		s.g2g(w, r)
 	case "/g2g/send":
-		s.rejectG2GSend(w, r)
+		s.sendG2G(w, r)
 	case "/status":
 		s.status(w, r)
 	case "/setup":
@@ -339,13 +354,15 @@ func (s *Server) g2g(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.render(w, "g2g", pageData{
-		Title:     "政府匿名通聯",
-		Active:    "g2g",
-		CSRFToken: current.csrfToken,
+		Title:      "政府匿名通聯",
+		Active:     "g2g",
+		CSRFToken:  current.csrfToken,
+		G2GEnabled: s.g2gEnabled(),
+		Recipients: s.privateRelayRecipients(),
 	})
 }
 
-func (s *Server) rejectG2GSend(w http.ResponseWriter, r *http.Request) {
+func (s *Server) sendG2G(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w, http.MethodPost)
 		return
@@ -354,7 +371,8 @@ func (s *Server) rejectG2GSend(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := parseCSRFForm(w, r); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, 8192)
+	if err := r.ParseForm(); err != nil {
 		http.Error(w, "送出請求格式無效。", http.StatusBadRequest)
 		return
 	}
@@ -362,7 +380,72 @@ func (s *Server) rejectG2GSend(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "送出請求已拒絕。", http.StatusForbidden)
 		return
 	}
-	http.Error(w, "匿名通聯尚未實作；訊息未送出、未排隊且未保存。", http.StatusNotImplemented)
+	if !s.g2gEnabled() {
+		http.Error(w, "身分尚未啟用；訊息未送出、未排隊且未保存。", http.StatusServiceUnavailable)
+		return
+	}
+	recipient := r.Form.Get("recipient")
+	body := []byte(r.Form.Get("message"))
+	if len(body) == 0 || len(body) > 2048 || !containsString(s.privateRelayRecipients(), recipient) {
+		clear(body)
+		s.renderStatus(w, "g2g", pageData{
+			Title:      "政府匿名通聯",
+			Active:     "g2g",
+			CSRFToken:  current.csrfToken,
+			G2GEnabled: true,
+			Recipients: s.privateRelayRecipients(),
+			Error:      "請選擇有效收件單位並輸入不超過 2048 位元組的訊息。",
+		}, http.StatusBadRequest)
+		return
+	}
+	messageID, err := s.privateRelay.QueueG2G(r.Context(), recipient, body)
+	clear(body)
+	if err != nil {
+		s.renderStatus(w, "g2g", pageData{
+			Title:      "政府匿名通聯",
+			Active:     "g2g",
+			CSRFToken:  current.csrfToken,
+			G2GEnabled: true,
+			Recipients: s.privateRelayRecipients(),
+			Error:      "目前無法安全排入傳送佇列；訊息未送出。",
+		}, http.StatusServiceUnavailable)
+		return
+	}
+	s.render(w, "g2g", pageData{
+		Title:      "政府匿名通聯",
+		Active:     "g2g",
+		CSRFToken:  current.csrfToken,
+		G2GEnabled: true,
+		Recipients: s.privateRelayRecipients(),
+		MessageID:  messageID,
+	})
+}
+
+func (s *Server) g2gEnabled() bool {
+	return s.privateRelay != nil && s.privateRelay.Active()
+}
+
+func (s *Server) privateRelayRecipients() []string {
+	if !s.g2gEnabled() {
+		return nil
+	}
+	return s.privateRelay.Recipients()
+}
+
+func (s *Server) forwardFailureCount() uint64 {
+	if !s.g2gEnabled() {
+		return 0
+	}
+	return s.privateRelay.ForwardFailures()
+}
+
+func containsString(values []string, expected string) bool {
+	for _, value := range values {
+		if value == expected {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
@@ -390,6 +473,8 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 		CSRFToken:       current.csrfToken,
 		QueueCount:      queueCount,
 		QuarantineCount: quarantineCount,
+		ForwardFailures: s.forwardFailureCount(),
+		G2GEnabled:      s.g2gEnabled(),
 	})
 }
 
@@ -447,15 +532,43 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		pin := []byte(r.FormValue("pin"))
-		if err := provisioning.ImportBundleFile(s.provisioningPath, encrypted, pin); err != nil {
+		bundle, err := provisioning.OpenBundle(encrypted, append([]byte(nil), pin...))
+		clear(pin)
+		if err != nil {
 			http.Error(w, "身分包驗證失敗或無法安全儲存。檔案未匯入。", http.StatusBadRequest)
 			return
+		}
+		defer provisioning.ClearBundleSecrets(&bundle)
+		if err := provisioning.ImportBundleFile(
+			s.provisioningPath,
+			encrypted,
+			append([]byte(nil), r.FormValue("pin")...),
+		); err != nil {
+			http.Error(w, "身分包驗證失敗或無法安全儲存。檔案未匯入。", http.StatusBadRequest)
+			return
+		}
+		if s.privateRelay != nil {
+			if err := s.privateRelay.Activate(bundle); err != nil {
+				if removeErr := os.Remove(s.provisioningPath); removeErr != nil {
+					s.internalError(w, "remove inactive imported bundle", removeErr)
+					return
+				}
+				s.renderStatus(w, "setup", pageData{
+					Title:         "首次啟用",
+					Active:        "setup",
+					CSRFToken:     current.csrfToken,
+					SetupComplete: false,
+					Error:         "身分包已驗證，但本機執行設定未通過檢查；檔案未保留，服務未啟用。",
+				}, http.StatusBadRequest)
+				return
+			}
 		}
 		s.render(w, "setup", pageData{
 			Title:         "首次啟用",
 			Active:        "setup",
 			CSRFToken:     current.csrfToken,
 			SetupComplete: true,
+			G2GEnabled:    s.g2gEnabled(),
 		})
 	default:
 		methodNotAllowed(w, http.MethodGet, http.MethodPost)

@@ -13,13 +13,19 @@ import (
 var (
 	ErrInvalidBatchConfig = errors.New("mixnet: invalid batch configuration")
 	ErrInvalidBatchPacket = errors.New("mixnet: batch packet must be exactly 8192 bytes")
+	ErrBatchPoolFull      = errors.New("mixnet: batch pool is full")
 )
+
+type RoutedPacket struct {
+	Destination string
+	Packet      []byte
+}
 
 type BatchPool struct {
 	mu       sync.Mutex
 	capacity int
 	meanWait time.Duration
-	packets  [][]byte
+	packets  []RoutedPacket
 	deadline time.Time
 }
 
@@ -31,6 +37,14 @@ func NewBatchPool(capacity int, meanWait time.Duration) (*BatchPool, error) {
 }
 
 func (p *BatchPool) Add(packet []byte, now time.Time) ([][]byte, error) {
+	batch, err := p.AddRouted("", packet, now)
+	if err != nil {
+		return nil, err
+	}
+	return routedPackets(batch), nil
+}
+
+func (p *BatchPool) AddRouted(destination string, packet []byte, now time.Time) ([]RoutedPacket, error) {
 	if p == nil || now.IsZero() {
 		return nil, ErrInvalidBatchConfig
 	}
@@ -46,7 +60,10 @@ func (p *BatchPool) Add(packet []byte, now time.Time) ([][]byte, error) {
 		}
 		p.deadline = now.Add(delay)
 	}
-	p.packets = append(p.packets, append([]byte(nil), packet...))
+	p.packets = append(p.packets, RoutedPacket{
+		Destination: destination,
+		Packet:      append([]byte(nil), packet...),
+	})
 	if len(p.packets) < p.capacity {
 		return nil, nil
 	}
@@ -54,6 +71,14 @@ func (p *BatchPool) Add(packet []byte, now time.Time) ([][]byte, error) {
 }
 
 func (p *BatchPool) FlushDue(now time.Time) ([][]byte, error) {
+	batch, err := p.FlushRoutedDue(now)
+	if err != nil {
+		return nil, err
+	}
+	return routedPackets(batch), nil
+}
+
+func (p *BatchPool) FlushRoutedDue(now time.Time) ([]RoutedPacket, error) {
 	if p == nil || now.IsZero() {
 		return nil, ErrInvalidBatchConfig
 	}
@@ -66,6 +91,14 @@ func (p *BatchPool) FlushDue(now time.Time) ([][]byte, error) {
 }
 
 func (p *BatchPool) Flush() ([][]byte, error) {
+	batch, err := p.FlushRouted()
+	if err != nil {
+		return nil, err
+	}
+	return routedPackets(batch), nil
+}
+
+func (p *BatchPool) FlushRouted() ([]RoutedPacket, error) {
 	if p == nil {
 		return nil, ErrInvalidBatchConfig
 	}
@@ -74,11 +107,41 @@ func (p *BatchPool) Flush() ([][]byte, error) {
 	return p.flushLocked()
 }
 
-func (p *BatchPool) flushLocked() ([][]byte, error) {
+func (p *BatchPool) Requeue(batch []RoutedPacket, now time.Time) error {
+	if p == nil || now.IsZero() || len(batch) == 0 {
+		return ErrInvalidBatchConfig
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.packets)+len(batch) > p.capacity {
+		return ErrBatchPoolFull
+	}
+	if len(p.packets) == 0 {
+		delay, err := poissonDelay(p.meanWait)
+		if err != nil {
+			return err
+		}
+		p.deadline = now.Add(delay)
+	}
+	requeued := make([]RoutedPacket, len(batch))
+	for index, item := range batch {
+		if len(item.Packet) != PacketSize || item.Destination == "" {
+			return ErrInvalidBatchPacket
+		}
+		requeued[index] = RoutedPacket{
+			Destination: item.Destination,
+			Packet:      append([]byte(nil), item.Packet...),
+		}
+	}
+	p.packets = append(requeued, p.packets...)
+	return nil
+}
+
+func (p *BatchPool) flushLocked() ([]RoutedPacket, error) {
 	if len(p.packets) == 0 {
 		return nil, nil
 	}
-	if err := shufflePackets(p.packets); err != nil {
+	if err := shuffleRoutedPackets(p.packets); err != nil {
 		return nil, err
 	}
 	batch := p.packets
@@ -87,7 +150,7 @@ func (p *BatchPool) flushLocked() ([][]byte, error) {
 	return batch, nil
 }
 
-func shufflePackets(packets [][]byte) error {
+func shuffleRoutedPackets(packets []RoutedPacket) error {
 	for index := len(packets) - 1; index > 0; index-- {
 		choice, err := rand.Int(rand.Reader, big.NewInt(int64(index+1)))
 		if err != nil {
@@ -97,6 +160,14 @@ func shufflePackets(packets [][]byte) error {
 		packets[index], packets[other] = packets[other], packets[index]
 	}
 	return nil
+}
+
+func routedPackets(batch []RoutedPacket) [][]byte {
+	packets := make([][]byte, len(batch))
+	for index, item := range batch {
+		packets[index] = append([]byte(nil), item.Packet...)
+	}
+	return packets
 }
 
 func poissonDelay(mean time.Duration) (time.Duration, error) {

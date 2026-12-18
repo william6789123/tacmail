@@ -1,7 +1,10 @@
 package main
 
 import (
+	"crypto/ecdh"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -95,6 +98,22 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) error {
 		return err
 	}
 	defer clearPQCIdentity(&identity)
+	mixnetPrivate, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return fmt.Errorf("generate Mixnet X25519 identity: %w", err)
+	}
+	mixnetPrivateBytes := mixnetPrivate.Bytes()
+	defer zero(mixnetPrivateBytes)
+	localNodeFound := false
+	for index := range directory.Nodes {
+		if directory.Nodes[index].NodeID == *nodeID {
+			directory.Nodes[index].X25519PublicB64 = base64.StdEncoding.EncodeToString(mixnetPrivate.PublicKey().Bytes())
+			localNodeFound = true
+		}
+	}
+	if !localNodeFound {
+		return errors.New("Mixnet directory must include the provisioned node_id")
+	}
 	bundle := provisioning.BundleV2{
 		Version: provisioning.BundleVersion,
 		NodeID:  *nodeID,
@@ -102,9 +121,10 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) error {
 			UserCertPEM: string(cert), UserKeyPEM: string(key),
 			CABundlePEM: string(ca), InitialCRLPEM: string(crl),
 		},
-		PQCIdentity:     identity,
-		TrustStore:      trustStore,
-		MixnetDirectory: directory,
+		PQCIdentity:      identity,
+		MixnetPrivateB64: base64.StdEncoding.EncodeToString(mixnetPrivateBytes),
+		TrustStore:       trustStore,
+		MixnetDirectory:  directory,
 		Policy: provisioning.BundlePolicy{
 			MinCipherSuite: *minSuite,
 			AllowedSuites: []string{
@@ -128,6 +148,7 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) error {
 	encrypted, err := provisioning.SealBundle(bundle, pin)
 	clearPQCIdentity(&bundle.PQCIdentity)
 	bundle.Classical.UserKeyPEM = ""
+	bundle.MixnetPrivateB64 = ""
 	if err != nil {
 		return err
 	}
@@ -135,7 +156,13 @@ func run(args []string, stdin *os.File, stdout, stderr io.Writer) error {
 		return err
 	}
 	hash := sha256.Sum256(encrypted)
-	if _, err := fmt.Fprintf(stdout, "Bundle SHA-256: %s\nPQC public fingerprint: %s\n", hex.EncodeToString(hash[:]), fingerprint); err != nil {
+	if _, err := fmt.Fprintf(
+		stdout,
+		"Bundle SHA-256: %s\nPQC public fingerprint: %s\nMixnet X25519 public key: %s\n",
+		hex.EncodeToString(hash[:]),
+		fingerprint,
+		base64.StdEncoding.EncodeToString(mixnetPrivate.PublicKey().Bytes()),
+	); err != nil {
 		return fmt.Errorf("write provision result: %w", err)
 	}
 	return nil

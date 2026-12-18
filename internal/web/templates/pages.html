@@ -93,14 +93,34 @@
 
 {{define "g2g"}}
 {{template "shell-start" .}}
+{{if .G2GEnabled}}
 <section class="notice notice-warning">
-  <h2>此功能尚未啟用</h2>
-  <p>目前版本沒有可用的匿名路由、投遞箱或 G2G 傳送流程。此頁不會接受、排隊或保存訊息。</p>
+  <h2>研究原型功能已啟用</h2>
+  <p>此節點會使用已載入的身分與靜態路由，將訊息加密並加入本機傳輸佇列。這不代表訊息已送達，也不構成對全球被動監聽者的匿名性保證。</p>
+</section>
+{{if .Error}}<p class="notice notice-error" role="alert">{{.Error}}</p>{{end}}
+{{if .MessageID}}<p class="notice">已加入傳輸佇列；訊息識別碼：{{.MessageID}}。送達狀態尚未確認。</p>{{end}}
+<form class="bundle-form" method="post" action="/g2g/send">
+  <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+  <label for="g2g-recipient">收件單位</label>
+  <select id="g2g-recipient" name="recipient" required>
+    <option value="">請選擇收件單位</option>
+    {{range .Recipients}}<option value="{{.}}">{{.}}</option>{{end}}
+  </select>
+  <label for="g2g-message">訊息（最多 2048 位元組）</label>
+  <textarea id="g2g-message" name="message" rows="8" maxlength="2048" required></textarea>
+  <button class="button button-primary" type="submit">加密並加入佇列</button>
+</form>
+{{else}}
+<section class="notice notice-warning">
+  <h2>身分與路由尚未啟用</h2>
+  <p>請先匯入有效的 .resil v2 身分包，並設定私有 SMTP ingress 憑證。此頁不會接受、排隊或保存訊息。</p>
 </section>
 <section class="protection-card">
   <span class="status-dot status-offline" aria-hidden="true"></span>
-  <div><h2>匿名通聯保護未提供</h2><p>本原型不應用於傳送機密或個人資料。</p></div>
+  <div><h2>尚未載入通訊身分</h2><p>本原型不應用於傳送機密或個人資料。</p></div>
 </section>
+{{end}}
 {{template "shell-end" .}}
 {{end}}
 
@@ -120,6 +140,10 @@
     <h2>掩護流量</h2><p>未提供</p>
   </article>
   <article class="status-card">
+    <h2>中繼暫緩轉送</h2>
+    {{if .G2GEnabled}}<p class="metric">{{.ForwardFailures}}</p><p>本程序記憶體中的混洗池保留待重試；程序重新啟動時可能遺失。</p>{{else}}<p>未啟用</p>{{end}}
+  </article>
+  <article class="status-card">
     <h2>待處理項目</h2><p class="metric">{{.QueueCount}}</p>
   </article>
   <article class="status-card">
@@ -134,10 +158,17 @@
 {{template "shell-start" .}}
 <p class="intro">匯入前會以離線憑證鏈、CRL、PQC 金鑰與目錄資料驗證身分包；只把原本已加密的封包以權限 0600 儲存。</p>
 {{if .SetupComplete}}
-  <section class="notice notice-warning">
-    <h2>封包已驗證並儲存</h2>
-    <p>目前原型不會熱載入 CryptoProvider、Mixnet 路由或傳輸通道；政府匿名通聯仍未啟用。請勿用此原型傳送機密資料。</p>
-  </section>
+  {{if .G2GEnabled}}
+    <section class="notice">
+      <h2>身分與節點設定已載入</h2>
+      <p>Hybrid CryptoProvider、離線信任資料與靜態 Mixnet/SMTP 路由已啟用於目前執行程序。此研究原型不提供正式匿名通訊保證。</p>
+    </section>
+  {{else}}
+    <section class="notice notice-warning">
+      <h2>封包已驗證並儲存</h2>
+      <p>目前執行程序沒有可用的私有 SMTP ingress 設定，因此不會啟用 G2G 通訊。</p>
+    </section>
+  {{end}}
 {{else}}
   <section class="notice notice-warning">
     <h2>本機原型限制</h2>

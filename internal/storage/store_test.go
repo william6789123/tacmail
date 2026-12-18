@@ -192,6 +192,17 @@ func TestOutboxAndQuarantineCRUD(t *testing.T) {
 	if len(items) != 1 || items[0].RetryCount != 2 || items[0].Status != OutboxRetrying {
 		t.Fatalf("updated outbox items = %+v", items)
 	}
+	pending, err := store.ListPendingOutbox(ctx, 10)
+	if err != nil || len(pending) != 1 {
+		t.Fatalf("ListPendingOutbox() = (%d, %v), want one retrying item", len(pending), err)
+	}
+	if err := store.UpdateOutbox(ctx, queueID, 20, now.Add(time.Hour), OutboxFailed); err != nil {
+		t.Fatal(err)
+	}
+	pending, err = store.ListPendingOutbox(ctx, 10)
+	if err != nil || len(pending) != 0 {
+		t.Fatalf("ListPendingOutbox(failed) = (%d, %v), want empty", len(pending), err)
+	}
 	if err := store.DeleteOutbox(ctx, queueID); err != nil {
 		t.Fatal(err)
 	}
