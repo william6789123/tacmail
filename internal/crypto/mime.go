@@ -282,8 +282,7 @@ func validateBroadcastMessage(message []byte) error {
 
 func writeHybridSignature(writer io.Writer, signature BroadcastSignature) error {
 	if len(signature.Ed25519Signature) != 64 ||
-		len(signature.MLDSASignature) != mldsa65.SignatureSize ||
-		len(signature.MLDSASignature) > 65535 {
+		len(signature.MLDSASignature) != mldsa65.SignatureSize {
 		return ErrInvalidSignature
 	}
 	if _, err := io.WriteString(writer, pqcSignatureMagic); err != nil {
@@ -296,7 +295,7 @@ func writeHybridSignature(writer io.Writer, signature BroadcastSignature) error 
 		return err
 	}
 	var length [2]byte
-	binary.BigEndian.PutUint16(length[:], uint16(len(signature.MLDSASignature)))
+	binary.BigEndian.PutUint16(length[:], mldsa65.SignatureSize)
 	if _, err := writer.Write(length[:]); err != nil {
 		return err
 	}

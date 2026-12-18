@@ -4,7 +4,7 @@ import (
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
-	"crypto/sha1"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -264,8 +264,8 @@ func subjectKeyID(publicKey crypto.PublicKey) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	digest := sha1.Sum(encoded) // #nosec G401 -- RFC 5280 SubjectKeyIdentifier uses this hash construction.
-	return digest[:], nil
+	digest := sha256.Sum256(encoded)
+	return digest[:20], nil
 }
 
 func certificatePEM(cert *x509.Certificate) []byte {

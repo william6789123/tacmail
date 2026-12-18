@@ -42,10 +42,10 @@ func (key HybridPublicKey) Validate() error {
 
 func (key HybridPublicKey) Fingerprint() Fingerprint {
 	hash := sha256.New()
-	_, _ = hash.Write([]byte("resil/hybrid-public-key/v2\x00"))
+	_, _ = hash.Write([]byte("resil/hybrid-public-key/v3\x00"))
 	for _, component := range [][]byte{key.X25519, key.MLKEM, key.Ed25519, key.MLDSA} {
-		var length [4]byte
-		binary.BigEndian.PutUint32(length[:], uint32(len(component)))
+		var length [8]byte
+		binary.BigEndian.PutUint64(length[:], uint64(len(component)))
 		_, _ = hash.Write(length[:])
 		_, _ = hash.Write(component)
 	}

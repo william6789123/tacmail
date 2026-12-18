@@ -118,8 +118,8 @@ func sealHybridPacket(recipient HybridPublicKey, plaintext []byte) ([]byte, erro
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, fmt.Errorf("generate AES-GCM nonce: %w", err)
 	}
-	if len(mlkemCiphertext) > 65535 {
-		return nil, errors.New("crypto: ML-KEM ciphertext exceeds packet limit")
+	if len(mlkemCiphertext) != mlkem768CiphertextSize {
+		return nil, errors.New("crypto: invalid ML-KEM ciphertext length")
 	}
 
 	header := make([]byte, 0, hybridPacketHeaderFixed+len(mlkemCiphertext))
@@ -128,7 +128,7 @@ func sealHybridPacket(recipient HybridPublicKey, plaintext []byte) ([]byte, erro
 	header = append(header, recipientFingerprint[:]...)
 	header = append(header, ephemeralPublic...)
 	var kemLength [2]byte
-	binary.BigEndian.PutUint16(kemLength[:], uint16(len(mlkemCiphertext)))
+	binary.BigEndian.PutUint16(kemLength[:], mlkem768CiphertextSize)
 	header = append(header, kemLength[:]...)
 	header = append(header, mlkemCiphertext...)
 	header = append(header, nonce...)
