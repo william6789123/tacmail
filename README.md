@@ -123,10 +123,7 @@ the CLI does not accept mailbox credentials.
 Headquarters can create an encrypted package with:
 
 ```sh
-go run ./cmd/provision create --node-id gov-01 --cert user.crt --key user.key \
-  --ca ca_chain.pem --crl offline_crls.pem --trust-store peers.json \
-  --mixnet mixnodes.json --uplinks uplinks.json --min-suite v2-hybrid-pqc \
-  --out gov-01.resil
+go run ./cmd/provision create --node-id gov-01 --cert user.crt --key user.key --ca ca_chain.pem --crl offline_crls.pem --trust-store peers.json --mixnet mixnodes.json --uplinks uplinks.json --min-suite v2-hybrid-pqc --out gov-01.resil
 ```
 
 The CLI reads its 6-12 digit package PIN without terminal echo, validates the
