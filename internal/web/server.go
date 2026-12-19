@@ -955,8 +955,8 @@ func (s *Server) renderStatus(w http.ResponseWriter, name string, data pageData,
 	}
 }
 
-func (s *Server) internalError(w http.ResponseWriter, operation string, err error) {
-	log.Printf("web: %s: %q", operation, err.Error())
+func (s *Server) internalError(w http.ResponseWriter, _ string, err error) {
+	log.Printf("web: internal operation failed (%T)", err)
 	http.Error(w, "目前無法讀取資料，請稍後重試。", http.StatusInternalServerError)
 }
 

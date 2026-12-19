@@ -28,7 +28,7 @@ var csrfInputPattern = regexp.MustCompile(`name="csrf" value="([^"]+)"`)
 
 const testLocalPassword = "test-local-admin-password-2026"
 
-func TestInternalErrorEscapesNewlinesInLoggedErrors(t *testing.T) {
+func TestInternalErrorDoesNotLogErrorDetails(t *testing.T) {
 	ui, _ := newTestServer(t)
 	var output bytes.Buffer
 	previousWriter, previousFlags := log.Writer(), log.Flags()
@@ -40,12 +40,14 @@ func TestInternalErrorEscapesNewlinesInLoggedErrors(t *testing.T) {
 	})
 
 	response := httptest.NewRecorder()
-	ui.internalError(response, "test operation", errors.New("bad input\nforged log entry"))
+	ui.internalError(response, "sensitive operation", errors.New("sensitive plaintext\nforged log entry"))
 	if response.Code != http.StatusInternalServerError {
 		t.Fatalf("internal error status = %d, want %d", response.Code, http.StatusInternalServerError)
 	}
-	if strings.Contains(output.String(), "\nforged log entry") {
-		t.Fatalf("logged error contains an unescaped injected line: %q", output.String())
+	if strings.Contains(output.String(), "sensitive operation") ||
+		strings.Contains(output.String(), "sensitive plaintext") ||
+		strings.Contains(output.String(), "forged log entry") {
+		t.Fatalf("internal error log exposed caller-provided details: %q", output.String())
 	}
 }
 
