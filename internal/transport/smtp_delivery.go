@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	sasl "github.com/emersion/go-sasl"
 	smtp "github.com/emersion/go-smtp"
 )
+
+var ErrSMTPAuthentication = errors.New("transport: SMTP authentication failed")
 
 type smtpDeliveryConfig struct {
 	RelayAddress string
@@ -26,6 +29,89 @@ type smtpDeliveryConfig struct {
 	WriteTimeout time.Duration
 }
 
+type SMTPSubmissionConfig struct {
+	RelayAddress string
+	TLSMode      TLSMode
+	TLSConfig    *tls.Config
+	ClientName   string
+	LocalAddr    string
+	Username     string
+	Password     string
+	DialTimeout  time.Duration
+	WriteTimeout time.Duration
+}
+
+func (SMTPSubmissionConfig) String() string {
+	return "SMTPSubmissionConfig{credentials:redacted}"
+}
+
+func (SMTPSubmissionConfig) GoString() string {
+	return "SMTPSubmissionConfig{credentials:redacted}"
+}
+
+func SendSMTPMessage(
+	ctx context.Context,
+	config SMTPSubmissionConfig,
+	from string,
+	recipients []string,
+	message []byte,
+) error {
+	if ctx == nil || len(recipients) == 0 || len(message) == 0 ||
+		config.DialTimeout <= 0 || config.WriteTimeout <= 0 ||
+		(config.TLSMode != TLSImplicit && config.TLSMode != TLSStartTLS) {
+		return errors.New("transport: invalid SMTP submission")
+	}
+	if config.TLSConfig != nil && config.TLSConfig.InsecureSkipVerify {
+		return errors.New("transport: TLS certificate verification cannot be disabled")
+	}
+	if (config.Username == "") != (config.Password == "") {
+		return errors.New("transport: SMTP username and password must be configured together")
+	}
+	if config.LocalAddr != "" && net.ParseIP(config.LocalAddr) == nil {
+		return errors.New("transport: local address must be an IP address")
+	}
+	if config.ClientName == "" {
+		config.ClientName = "localhost"
+	}
+	if strings.ContainsAny(config.ClientName, "\r\n ") {
+		return errors.New("transport: invalid SMTP client name")
+	}
+	_, port, err := net.SplitHostPort(config.RelayAddress)
+	if err != nil {
+		return errors.New("transport: invalid SMTP relay address")
+	}
+	expectedPort := "465"
+	if config.TLSMode == TLSStartTLS {
+		expectedPort = "587"
+	}
+	if port != expectedPort {
+		return fmt.Errorf("transport: %s requires relay port %s", config.TLSMode, expectedPort)
+	}
+	fromAddress, err := parseMailbox(from)
+	if err != nil || fromAddress.Address == "" {
+		return errors.New("transport: invalid SMTP sender address")
+	}
+	cleanRecipients := make([]string, len(recipients))
+	for index, recipient := range recipients {
+		address, err := parseMailbox(recipient)
+		if err != nil || address.Address == "" {
+			return errors.New("transport: invalid SMTP recipient address")
+		}
+		cleanRecipients[index] = address.Address
+	}
+	return sendSMTPMessageTo(ctx, smtpDeliveryConfig{
+		RelayAddress: config.RelayAddress,
+		TLSMode:      config.TLSMode,
+		TLSConfig:    config.TLSConfig,
+		ClientName:   config.ClientName,
+		LocalAddr:    config.LocalAddr,
+		Username:     config.Username,
+		Password:     config.Password,
+		DialTimeout:  config.DialTimeout,
+		WriteTimeout: config.WriteTimeout,
+	}, fromAddress.Address, cleanRecipients, message)
+}
+
 func sendSMTPMessage(
 	ctx context.Context,
 	config smtpDeliveryConfig,
@@ -33,8 +119,21 @@ func sendSMTPMessage(
 	recipient string,
 	message []byte,
 ) error {
+	return sendSMTPMessageTo(ctx, config, from, []string{recipient}, message)
+}
+
+func sendSMTPMessageTo(
+	ctx context.Context,
+	config smtpDeliveryConfig,
+	from string,
+	recipients []string,
+	message []byte,
+) error {
 	if ctx == nil {
 		return errors.New("transport: send context is required")
+	}
+	if len(recipients) == 0 {
+		return errors.New("transport: at least one SMTP recipient is required")
 	}
 	host, _, err := net.SplitHostPort(config.RelayAddress)
 	if err != nil {
@@ -93,14 +192,19 @@ func sendSMTPMessage(
 	}
 	if config.Username != "" {
 		if err := client.Auth(sasl.NewPlainClient("", config.Username, config.Password)); err != nil {
-			return fmt.Errorf("transport: SMTP authentication failed: %w", err)
+			return fmt.Errorf("%w: %v", ErrSMTPAuthentication, err)
 		}
 	}
 	if err := client.Mail(from, nil); err != nil {
 		return fmt.Errorf("transport: SMTP MAIL FROM: %w", err)
 	}
-	if err := client.Rcpt(recipient, nil); err != nil {
-		return fmt.Errorf("transport: SMTP RCPT TO: %w", err)
+	for _, recipient := range recipients {
+		if strings.ContainsAny(recipient, "\r\n") {
+			return errors.New("transport: invalid SMTP recipient")
+		}
+		if err := client.Rcpt(recipient, nil); err != nil {
+			return fmt.Errorf("transport: SMTP RCPT TO: %w", err)
+		}
 	}
 	writer, err := client.Data()
 	if err != nil {
@@ -113,8 +217,7 @@ func sendSMTPMessage(
 	if err := writer.Close(); err != nil {
 		return fmt.Errorf("transport: finish SMTP message: %w", err)
 	}
-	if err := client.Quit(); err != nil {
-		return fmt.Errorf("transport: close SMTP session: %w", err)
-	}
+	// DATA has been accepted; a QUIT failure must not trigger failover and duplicate delivery.
+	_ = client.Quit()
 	return nil
 }

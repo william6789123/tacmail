@@ -36,6 +36,7 @@ const outboxTableDefinition = `(
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	msg_id TEXT NOT NULL UNIQUE,
 	track TEXT NOT NULL CHECK (track IN ('private_relay', 'public_broadcast')),
+	delivery_channel TEXT NOT NULL DEFAULT 'relay' CHECK (delivery_channel IN ('relay', 'mail')),
 	payload BLOB NOT NULL,
 	retry_count INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
 	next_retry_at TEXT NOT NULL,
@@ -103,6 +104,33 @@ func (s *Store) migrate(ctx context.Context) error {
 			created_at TEXT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS dead_drop_expiry_idx ON dead_drop_box (expires_at)`,
+		`CREATE TABLE IF NOT EXISTS imap_sync_state (
+			account_id TEXT NOT NULL,
+			mailbox TEXT NOT NULL,
+			last_uid INTEGER NOT NULL CHECK (last_uid >= 0),
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (account_id, mailbox)
+		)`,
+		`CREATE TABLE IF NOT EXISTS mail_account_daily_quota (
+			account_id TEXT NOT NULL,
+			utc_date TEXT NOT NULL,
+			sent_count INTEGER NOT NULL CHECK (sent_count >= 0),
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY (account_id, utc_date)
+		)`,
+		`CREATE TABLE IF NOT EXISTS local_operator (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			username TEXT NOT NULL UNIQUE,
+			password_salt BLOB NOT NULL CHECK (length(password_salt) = 16),
+			password_verifier BLOB NOT NULL CHECK (length(password_verifier) = 32),
+			config_salt BLOB NOT NULL CHECK (length(config_salt) = 16),
+			created_at TEXT NOT NULL
+		)`,
+		`CREATE TABLE IF NOT EXISTS local_settings (
+			setting_key TEXT PRIMARY KEY,
+			value BLOB NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS quarantine (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			raw_data BLOB NOT NULL,
@@ -139,10 +167,55 @@ func (s *Store) migrate(ctx context.Context) error {
 		_ = tx.Rollback()
 		return fmt.Errorf("migrate outbox tracks: %w", err)
 	}
+	if err := ensureOutboxDeliveryChannel(ctx, tx); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("migrate outbox delivery channel: %w", err)
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit SQLite schema migration: %w", err)
 	}
 	return nil
+}
+
+func ensureOutboxDeliveryChannel(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, "PRAGMA table_info(outbox_queue)")
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var (
+			cid          int
+			name         string
+			columnType   string
+			notNull      int
+			defaultValue sql.NullString
+			primaryKey   int
+		)
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == "delivery_channel" {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if found {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx,
+		`ALTER TABLE outbox_queue
+		 ADD COLUMN delivery_channel TEXT NOT NULL DEFAULT 'relay'
+		 CHECK (delivery_channel IN ('relay', 'mail'))`,
+	)
+	return err
 }
 
 func migrateLegacyTrack(

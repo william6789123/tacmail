@@ -20,14 +20,22 @@ const (
 )
 
 type OutboxItem struct {
-	ID          int64
-	MsgID       framing.UUID
-	Track       framing.Track
-	Payload     []byte
-	RetryCount  int
-	NextRetryAt time.Time
-	Status      OutboxStatus
-	CreatedAt   time.Time
+	ID              int64
+	MsgID           framing.UUID
+	Track           framing.Track
+	DeliveryChannel string
+	Payload         []byte
+	RetryCount      int
+	NextRetryAt     time.Time
+	Status          OutboxStatus
+	CreatedAt       time.Time
+}
+
+type MailOutboxCounts struct {
+	Queued   int
+	Retrying int
+	Sent     int
+	Failed   int
 }
 
 var ErrInvalidOutboxItem = errors.New("storage: invalid outbox item")
@@ -39,7 +47,31 @@ func (s *Store) Enqueue(
 	payload []byte,
 	nextRetryAt time.Time,
 ) (int64, error) {
+	return s.enqueue(ctx, msgID, track, "relay", payload, nextRetryAt)
+}
+
+func (s *Store) EnqueueMail(
+	ctx context.Context,
+	msgID framing.UUID,
+	track framing.Track,
+	message []byte,
+	nextRetryAt time.Time,
+) (int64, error) {
+	return s.enqueue(ctx, msgID, track, "mail", message, nextRetryAt)
+}
+
+func (s *Store) enqueue(
+	ctx context.Context,
+	msgID framing.UUID,
+	track framing.Track,
+	deliveryChannel string,
+	payload []byte,
+	nextRetryAt time.Time,
+) (int64, error) {
 	if !validTrack(track) || msgID == "" || payload == nil || nextRetryAt.IsZero() {
+		return 0, ErrInvalidOutboxItem
+	}
+	if deliveryChannel != "relay" && deliveryChannel != "mail" {
 		return 0, ErrInvalidOutboxItem
 	}
 	db, err := s.database()
@@ -49,10 +81,11 @@ func (s *Store) Enqueue(
 	now := time.Now().UTC()
 	result, err := db.ExecContext(ctx,
 		`INSERT INTO outbox_queue
-			(msg_id, track, payload, retry_count, next_retry_at, status, created_at)
-		 VALUES (?, ?, ?, 0, ?, ?, ?)`,
+			(msg_id, track, delivery_channel, payload, retry_count, next_retry_at, status, created_at)
+		 VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
 		string(msgID),
 		string(track),
+		deliveryChannel,
 		payload,
 		nextRetryAt.UTC().Format(time.RFC3339Nano),
 		string(OutboxQueued),
@@ -74,7 +107,7 @@ func (s *Store) GetOutboxItem(ctx context.Context, id int64) (OutboxItem, error)
 		return OutboxItem{}, err
 	}
 	item, err := scanOutboxItem(db.QueryRowContext(ctx,
-		`SELECT id, msg_id, track, payload, retry_count, next_retry_at, status, created_at
+		`SELECT id, msg_id, track, delivery_channel, payload, retry_count, next_retry_at, status, created_at
 		 FROM outbox_queue WHERE id = ?`,
 		id,
 	))
@@ -82,6 +115,35 @@ func (s *Store) GetOutboxItem(ctx context.Context, id int64) (OutboxItem, error)
 		return OutboxItem{}, ErrNotFound
 	}
 	return item, err
+}
+
+func (s *Store) GetOutboxDeliveryState(
+	ctx context.Context,
+	msgID framing.UUID,
+) (OutboxStatus, string, error) {
+	if msgID == "" {
+		return "", "", ErrInvalidOutboxItem
+	}
+	db, err := s.database()
+	if err != nil {
+		return "", "", err
+	}
+	var status OutboxStatus
+	var deliveryChannel string
+	err = db.QueryRowContext(ctx,
+		"SELECT status, delivery_channel FROM outbox_queue WHERE msg_id = ?",
+		string(msgID),
+	).Scan(&status, &deliveryChannel)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("read outbox delivery state: %w", err)
+	}
+	if !validOutboxStatus(status) || (deliveryChannel != "relay" && deliveryChannel != "mail") {
+		return "", "", errors.New("stored outbox delivery state is invalid")
+	}
+	return status, deliveryChannel, nil
 }
 
 func (s *Store) ListOutbox(ctx context.Context, limit int) ([]OutboxItem, error) {
@@ -93,7 +155,7 @@ func (s *Store) ListOutbox(ctx context.Context, limit int) ([]OutboxItem, error)
 		return nil, err
 	}
 	rows, err := db.QueryContext(ctx,
-		`SELECT id, msg_id, track, payload, retry_count, next_retry_at, status, created_at
+		`SELECT id, msg_id, track, delivery_channel, payload, retry_count, next_retry_at, status, created_at
 		 FROM outbox_queue ORDER BY id LIMIT ?`,
 		limit,
 	)
@@ -124,7 +186,7 @@ func (s *Store) ListPendingOutbox(ctx context.Context, limit int) ([]OutboxItem,
 		return nil, err
 	}
 	rows, err := db.QueryContext(ctx,
-		`SELECT id, msg_id, track, payload, retry_count, next_retry_at, status, created_at
+		`SELECT id, msg_id, track, delivery_channel, payload, retry_count, next_retry_at, status, created_at
 		 FROM outbox_queue
 		 WHERE status IN (?, ?)
 		 ORDER BY next_retry_at, id
@@ -151,6 +213,80 @@ func (s *Store) ListPendingOutbox(ctx context.Context, limit int) ([]OutboxItem,
 	return items, nil
 }
 
+func (s *Store) ListPendingRelayOutbox(ctx context.Context, limit int) ([]OutboxItem, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("relay outbox limit must be positive")
+	}
+	db, err := s.database()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT id, msg_id, track, delivery_channel, payload, retry_count, next_retry_at, status, created_at
+		 FROM outbox_queue
+		 WHERE delivery_channel = ? AND status IN (?, ?)
+		 ORDER BY next_retry_at, id
+		 LIMIT ?`,
+		"relay",
+		string(OutboxQueued),
+		string(OutboxRetrying),
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list pending relay outbox items: %w", err)
+	}
+	defer rows.Close()
+	items := make([]OutboxItem, 0)
+	for rows.Next() {
+		item, err := scanOutboxItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read pending relay outbox items: %w", err)
+	}
+	return items, nil
+}
+
+func (s *Store) ListPendingMailOutbox(ctx context.Context, limit int) ([]OutboxItem, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("mail outbox limit must be positive")
+	}
+	db, err := s.database()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT id, msg_id, track, delivery_channel, payload, retry_count, next_retry_at, status, created_at
+		 FROM outbox_queue
+		 WHERE delivery_channel = ? AND status IN (?, ?)
+		 ORDER BY next_retry_at, id
+		 LIMIT ?`,
+		"mail",
+		string(OutboxQueued),
+		string(OutboxRetrying),
+		limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list pending mail outbox items: %w", err)
+	}
+	defer rows.Close()
+	items := make([]OutboxItem, 0)
+	for rows.Next() {
+		item, err := scanOutboxItem(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read pending mail outbox items: %w", err)
+	}
+	return items, nil
+}
+
 func (s *Store) CountOutbox(ctx context.Context) (int, error) {
 	db, err := s.database()
 	if err != nil {
@@ -161,6 +297,45 @@ func (s *Store) CountOutbox(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("count queued messages: %w", err)
 	}
 	return count, nil
+}
+
+func (s *Store) CountMailOutbox(ctx context.Context) (MailOutboxCounts, error) {
+	db, err := s.database()
+	if err != nil {
+		return MailOutboxCounts{}, err
+	}
+	rows, err := db.QueryContext(ctx,
+		`SELECT status, COUNT(*) FROM outbox_queue
+		 WHERE delivery_channel = 'mail' GROUP BY status`,
+	)
+	if err != nil {
+		return MailOutboxCounts{}, fmt.Errorf("count mail outbox items: %w", err)
+	}
+	defer rows.Close()
+	var counts MailOutboxCounts
+	for rows.Next() {
+		var status OutboxStatus
+		var count int
+		if err := rows.Scan(&status, &count); err != nil {
+			return MailOutboxCounts{}, fmt.Errorf("read mail outbox counts: %w", err)
+		}
+		switch status {
+		case OutboxQueued:
+			counts.Queued = count
+		case OutboxRetrying:
+			counts.Retrying = count
+		case OutboxSent:
+			counts.Sent = count
+		case OutboxFailed:
+			counts.Failed = count
+		default:
+			return MailOutboxCounts{}, errors.New("stored mail outbox status is invalid")
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return MailOutboxCounts{}, fmt.Errorf("read mail outbox counts: %w", err)
+	}
+	return counts, nil
 }
 
 func (s *Store) UpdateOutbox(
@@ -220,14 +395,15 @@ func (s *Store) DeleteOutbox(ctx context.Context, id int64) error {
 
 func scanOutboxItem(row rowScanner) (OutboxItem, error) {
 	var (
-		item                              OutboxItem
-		msgID, track, nextRetryAt, status string
-		createdAt                         string
+		item                                               OutboxItem
+		msgID, track, deliveryChannel, nextRetryAt, status string
+		createdAt                                          string
 	)
 	if err := row.Scan(
 		&item.ID,
 		&msgID,
 		&track,
+		&deliveryChannel,
 		&item.Payload,
 		&item.RetryCount,
 		&nextRetryAt,
@@ -238,6 +414,7 @@ func scanOutboxItem(row rowScanner) (OutboxItem, error) {
 	}
 	item.MsgID = framing.UUID(msgID)
 	item.Track = framing.Track(track)
+	item.DeliveryChannel = deliveryChannel
 	item.Status = OutboxStatus(status)
 	var err error
 	item.NextRetryAt, err = time.Parse(time.RFC3339Nano, nextRetryAt)
@@ -249,6 +426,7 @@ func scanOutboxItem(row rowScanner) (OutboxItem, error) {
 		return OutboxItem{}, fmt.Errorf("parse outbox creation time: %w", err)
 	}
 	if item.NextRetryAt.IsZero() || item.CreatedAt.IsZero() || !validTrack(item.Track) ||
+		(item.DeliveryChannel != "relay" && item.DeliveryChannel != "mail") ||
 		item.RetryCount < 0 || !validOutboxStatus(item.Status) {
 		return OutboxItem{}, fmt.Errorf("stored outbox item is invalid")
 	}

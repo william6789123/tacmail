@@ -3,7 +3,13 @@ package web
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"mime/multipart"
@@ -17,12 +23,16 @@ import (
 	"testing"
 	"time"
 
+	cryptocore "github.com/william6789123/tacmail/internal/crypto"
 	"github.com/william6789123/tacmail/internal/framing"
 	"github.com/william6789123/tacmail/internal/provisioning"
 	"github.com/william6789123/tacmail/internal/storage"
+	testpki "github.com/william6789123/tacmail/internal/testutil/pki"
 )
 
 var csrfInputPattern = regexp.MustCompile(`name="csrf" value="([^"]+)"`)
+
+const testLocalPassword = "test-local-admin-password-2026"
 
 func TestInternalErrorEscapesNewlinesInLoggedErrors(t *testing.T) {
 	ui, _ := newTestServer(t)
@@ -54,30 +64,40 @@ func TestUnauthenticatedDashboardRedirectsToLogin(t *testing.T) {
 	}
 }
 
-func TestFirstLoginRedirectsToBundleSetupAndRejectsTamperedPackage(t *testing.T) {
+func TestFirstUseCreatesLocalAccountAndRejectsTamperedPackage(t *testing.T) {
 	store, err := storage.Open(context.Background(), ":memory:")
 	if err != nil {
 		t.Fatalf("storage.Open() error = %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
 	bundlePath := filepath.Join(t.TempDir(), "node.resil")
-	ui, err := New(Config{PIN: "123456", Store: store, ProvisioningPath: bundlePath})
+	ui, err := New(Config{Store: store, ProvisioningPath: bundlePath})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
 	loginPage := serve(t, ui, http.MethodGet, "/login", "", nil, "")
-	csrf := extractCSRF(t, loginPage.Body.String())
-	loginForm := url.Values{"csrf": {csrf}, "pin": {"123456"}}
-	loginResponse := serve(t, ui, http.MethodPost, "/login", loginForm.Encode(),
-		loginPage.Result().Cookies()[0], "application/x-www-form-urlencoded")
-	if loginResponse.Code != http.StatusSeeOther || loginResponse.Header().Get("Location") != "/setup" {
-		t.Fatalf("first login = %d, Location %q; want redirect to /setup",
-			loginResponse.Code, loginResponse.Header().Get("Location"))
+	if loginPage.Code != http.StatusSeeOther || loginPage.Header().Get("Location") != "/register" {
+		t.Fatalf("first GET /login = %d, Location %q; want /register",
+			loginPage.Code, loginPage.Header().Get("Location"))
 	}
-	cookie := loginResponse.Result().Cookies()[0]
+	registerPage := serve(t, ui, http.MethodGet, "/register", "", nil, "")
+	cookie := registerPage.Result().Cookies()[0]
+	registerForm := url.Values{
+		"csrf":             {extractCSRF(t, registerPage.Body.String())},
+		"username":         {"local-admin"},
+		"password":         {testLocalPassword},
+		"password_confirm": {testLocalPassword},
+	}
+	registerResponse := serve(t, ui, http.MethodPost, "/register", registerForm.Encode(),
+		cookie, "application/x-www-form-urlencoded")
+	if registerResponse.Code != http.StatusSeeOther || registerResponse.Header().Get("Location") != "/setup" {
+		t.Fatalf("first account creation = %d, Location %q; want /setup",
+			registerResponse.Code, registerResponse.Header().Get("Location"))
+	}
+	cookie = registerResponse.Result().Cookies()[0]
 	setupPage := serve(t, ui, http.MethodGet, "/setup", "", cookie, "")
-	if setupPage.Code != http.StatusOK || !strings.Contains(setupPage.Body.String(), "不會啟用 Mixnet") {
-		t.Fatalf("setup page did not clearly state current capability boundaries")
+	if setupPage.Code != http.StatusOK || !strings.Contains(setupPage.Body.String(), "研究原型") {
+		t.Fatalf("setup page did not clearly state prototype boundaries")
 	}
 
 	var body bytes.Buffer
@@ -86,7 +106,7 @@ func TestFirstLoginRedirectsToBundleSetupAndRejectsTamperedPackage(t *testing.T)
 		t.Fatalf("write CSRF field: %v", err)
 	}
 	if err := writer.WriteField("pin", "123456"); err != nil {
-		t.Fatalf("write PIN field: %v", err)
+		t.Fatalf("write bundle PIN field: %v", err)
 	}
 	part, err := writer.CreateFormFile("bundle", "tampered.resil")
 	if err != nil {
@@ -111,15 +131,61 @@ func TestFirstLoginRedirectsToBundleSetupAndRejectsTamperedPackage(t *testing.T)
 	if _, err := os.Stat(bundlePath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("tampered upload created bundle file: %v", err)
 	}
+	operator, err := store.GetLocalOperator(context.Background())
+	if err != nil || operator.Username != "local-admin" || len(operator.PasswordVerifier) != 32 {
+		t.Fatalf("stored first local account = (%+v, %v)", operator, err)
+	}
 }
 
-func TestFiveIncorrectLoginPINsLockForFiveMinutes(t *testing.T) {
+func TestStoredIdentityBundleUnlocksThroughWebControlCenter(t *testing.T) {
+	_, store := newTestServer(t)
+	bundle := makeWebTestBundle(t)
+	encrypted, err := provisioning.SealBundle(bundle, []byte("123456"))
+	if err != nil {
+		t.Fatalf("SealBundle() error = %v", err)
+	}
+	bundlePath := filepath.Join(t.TempDir(), "node.resil")
+	if err := os.WriteFile(bundlePath, encrypted, 0600); err != nil {
+		t.Fatalf("WriteFile(bundle) error = %v", err)
+	}
+	runtime := &testPrivateRelayRuntime{}
+	ui, err := New(Config{Store: store, PrivateRelay: runtime, ProvisioningPath: bundlePath})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	cookie := login(t, ui)
+	setupPage := serve(t, ui, http.MethodGet, "/setup", "", cookie, "")
+	if setupPage.Code != http.StatusOK ||
+		!strings.Contains(setupPage.Body.String(), "解鎖並啟用") ||
+		strings.Contains(setupPage.Body.String(), `type="file"`) {
+		t.Fatal("stored identity bundle page did not render the unlock-only flow")
+	}
+	form := url.Values{
+		"csrf": {extractCSRF(t, setupPage.Body.String())},
+		"pin":  {"123456"},
+	}
+	response := serve(t, ui, http.MethodPost, "/setup", form.Encode(), cookie, "application/x-www-form-urlencoded")
+	if response.Code != http.StatusOK || !runtime.active ||
+		!strings.Contains(response.Body.String(), "身分與節點設定已載入") {
+		t.Fatalf("POST /setup unlock = %d, active %t; body %s", response.Code, runtime.active, response.Body.String())
+	}
+	stored, err := os.ReadFile(bundlePath)
+	if err != nil || !bytes.Equal(stored, encrypted) {
+		t.Fatalf("unlock changed or removed the encrypted identity package: %v", err)
+	}
+}
+
+func TestFiveIncorrectLocalPasswordsLockForFiveMinutes(t *testing.T) {
 	ui, _ := newTestServer(t)
 	loginPage := serve(t, ui, http.MethodGet, "/login", "", nil, "")
 	cookie := loginPage.Result().Cookies()[0]
 	csrf := extractCSRF(t, loginPage.Body.String())
 	for attempt := 1; attempt <= 5; attempt++ {
-		form := url.Values{"csrf": {csrf}, "pin": {"654321"}}
+		form := url.Values{
+			"csrf":     {csrf},
+			"username": {"local-admin"},
+			"password": {"wrong-local-password"},
+		}
 		response := serve(t, ui, http.MethodPost, "/login", form.Encode(), cookie, "application/x-www-form-urlencoded")
 		want := http.StatusUnauthorized
 		if attempt == 5 {
@@ -129,7 +195,7 @@ func TestFiveIncorrectLoginPINsLockForFiveMinutes(t *testing.T) {
 			t.Fatalf("failed login attempt %d = %d, want %d", attempt, response.Code, want)
 		}
 	}
-	form := url.Values{"csrf": {csrf}, "pin": {"123456"}}
+	form := url.Values{"csrf": {csrf}, "username": {"local-admin"}, "password": {testLocalPassword}}
 	response := serve(t, ui, http.MethodPost, "/login", form.Encode(), cookie, "application/x-www-form-urlencoded")
 	if response.Code != http.StatusTooManyRequests {
 		t.Fatalf("login during lockout = %d, want %d", response.Code, http.StatusTooManyRequests)
@@ -169,8 +235,8 @@ func TestActiveG2GRuntimeQueuesWithoutEchoingPlaintext(t *testing.T) {
 		t.Fatalf("storage.Open() error = %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	runtime := &testPrivateRelayRuntime{recipients: []string{"gov-02"}, messageID: "test-message-id"}
-	ui, err := New(Config{PIN: "123456", Store: store, PrivateRelay: runtime})
+	runtime := &testPrivateRelayRuntime{recipients: []string{"gov-02"}, messageID: "test-message-id", active: true}
+	ui, err := New(Config{Store: store, PrivateRelay: runtime})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -293,7 +359,7 @@ func TestLoginAcceptsOpaqueOriginOnlyForSameOriginNavigation(t *testing.T) {
 	loginPage := serve(t, ui, http.MethodGet, "/login", "", nil, "")
 	csrf := extractCSRF(t, loginPage.Body.String())
 	cookie := loginPage.Result().Cookies()[0]
-	form := url.Values{"csrf": {csrf}, "pin": {"123456"}}
+	form := url.Values{"csrf": {csrf}, "username": {"local-admin"}, "password": {testLocalPassword}}
 	request := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(form.Encode()))
 	request.Host = "127.0.0.1"
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -339,7 +405,14 @@ func newTestServer(t *testing.T) (*Server, *storage.Store) {
 			t.Errorf("Store.Close() error = %v", err)
 		}
 	})
-	ui, err := New(Config{PIN: "123456", Store: store})
+	passwordSalt := make([]byte, localSaltSize)
+	configSalt := make([]byte, localSaltSize)
+	verifier := deriveLocalPassword(testLocalPassword, passwordSalt)
+	if err := store.CreateLocalOperator(context.Background(), "local-admin", passwordSalt, verifier, configSalt); err != nil {
+		t.Fatalf("CreateLocalOperator() error = %v", err)
+	}
+	clear(verifier)
+	ui, err := New(Config{Store: store})
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
@@ -349,6 +422,29 @@ func newTestServer(t *testing.T) (*Server, *storage.Store) {
 func login(t *testing.T, ui *Server) *http.Cookie {
 	t.Helper()
 	loginPage := serve(t, ui, http.MethodGet, "/login", "", nil, "")
+	if loginPage.Code == http.StatusSeeOther && loginPage.Header().Get("Location") == "/register" {
+		registerPage := serve(t, ui, http.MethodGet, "/register", "", nil, "")
+		registerCookie := registerPage.Result().Cookies()[0]
+		form := url.Values{
+			"csrf":             {extractCSRF(t, registerPage.Body.String())},
+			"username":         {"local-admin"},
+			"password":         {testLocalPassword},
+			"password_confirm": {testLocalPassword},
+		}
+		response := serve(
+			t,
+			ui,
+			http.MethodPost,
+			"/register",
+			form.Encode(),
+			registerCookie,
+			"application/x-www-form-urlencoded",
+		)
+		if response.Code != http.StatusSeeOther {
+			t.Fatalf("POST /register = %d, want redirect; body %s", response.Code, response.Body.String())
+		}
+		return response.Result().Cookies()[0]
+	}
 	if loginPage.Code != http.StatusOK {
 		t.Fatalf("GET /login = %d, want %d", loginPage.Code, http.StatusOK)
 	}
@@ -357,7 +453,7 @@ func login(t *testing.T, ui *Server) *http.Cookie {
 	if len(cookies) != 1 {
 		t.Fatalf("GET /login returned %d cookies, want 1", len(cookies))
 	}
-	form := url.Values{"csrf": {csrf}, "pin": {"123456"}}
+	form := url.Values{"csrf": {csrf}, "username": {"local-admin"}, "password": {testLocalPassword}}
 	response := serve(t, ui, http.MethodPost, "/login", form.Encode(), cookies[0], "application/x-www-form-urlencoded")
 	if response.Code != http.StatusSeeOther {
 		t.Fatalf("POST /login = %d, want redirect; body %s", response.Code, response.Body.String())
@@ -401,6 +497,84 @@ func extractCSRF(t *testing.T, body string) string {
 	return match[1]
 }
 
+func makeWebTestBundle(t *testing.T) provisioning.BundleV2 {
+	t.Helper()
+	chain, err := testpki.GenerateChain(testpki.Options{})
+	if err != nil {
+		t.Fatalf("GenerateChain() error = %v", err)
+	}
+	privateDER, err := x509.MarshalPKCS8PrivateKey(chain.LeafPrivateKey)
+	if err != nil {
+		t.Fatalf("MarshalPKCS8PrivateKey() error = %v", err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: chain.LeafCertificate.Raw})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateDER})
+	caBundle := append(
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: chain.RootCertificate.Raw}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: chain.IntermediateCertificate.Raw})...,
+	)
+	identity, publicKey, fingerprint, err := provisioning.GeneratePQCIdentity()
+	if err != nil {
+		t.Fatalf("GeneratePQCIdentity() error = %v", err)
+	}
+	localMixnetKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("Generate local Mixnet key: %v", err)
+	}
+	nodes := []provisioning.MixNode{{
+		NodeID:          "gov-01",
+		Address:         "gov-01.invalid:465",
+		Recipient:       "relay-gov-01@routes.invalid",
+		X25519PublicB64: base64.StdEncoding.EncodeToString(localMixnetKey.PublicKey().Bytes()),
+	}}
+	for index := 1; index <= 3; index++ {
+		key, err := ecdh.X25519().GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatalf("Generate remote Mixnet key: %v", err)
+		}
+		nodes = append(nodes, provisioning.MixNode{
+			NodeID:          fmt.Sprintf("mix-%d", index),
+			Address:         fmt.Sprintf("mix-%d.invalid:465", index),
+			Recipient:       fmt.Sprintf("relay-mix-%d@routes.invalid", index),
+			X25519PublicB64: base64.StdEncoding.EncodeToString(key.PublicKey().Bytes()),
+		})
+	}
+	return provisioning.BundleV2{
+		Version: provisioning.BundleVersion,
+		NodeID:  "gov-01",
+		Classical: provisioning.ClassicalBundle{
+			UserCertPEM:   string(certPEM),
+			UserKeyPEM:    string(keyPEM),
+			CABundlePEM:   string(caBundle),
+			InitialCRLPEM: string(chain.CRLPEM()),
+		},
+		PQCIdentity:      identity,
+		MixnetPrivateB64: base64.StdEncoding.EncodeToString(localMixnetKey.Bytes()),
+		TrustStore: []provisioning.TrustEntry{{
+			NodeID:        "gov-02",
+			Fingerprint:   fingerprint,
+			PublicKey:     publicKey,
+			SignerCertPEM: string(certPEM),
+		}},
+		MixnetDirectory: provisioning.MixnetDirectory{
+			Nodes: nodes,
+			DeadDrops: []provisioning.Endpoint{
+				{NodeID: "gov-01", URL: "smtps://gov-01.invalid:465/dead-drop", Recipient: "gov-01-drop@routes.invalid"},
+				{NodeID: "gov-02", URL: "smtps://gov-02.invalid:465/dead-drop", Recipient: "gov-02-drop@routes.invalid"},
+			},
+		},
+		Policy: provisioning.BundlePolicy{
+			MinCipherSuite:          string(cryptocore.SuiteV2HybridPQC),
+			AllowedSuites:           []string{string(cryptocore.SuiteV1ClassicalSMIME), string(cryptocore.SuiteV2HybridPQC)},
+			ClockSkewSeconds:        120,
+			DefaultCoverTrafficMode: "standard",
+		},
+		Uplinks: []provisioning.Uplink{{
+			ID: "primary", Address: "relay.invalid:465", Transport: "smtps-465", RouteDomain: "routes.invalid",
+		}},
+	}
+}
+
 func testEnvelope(id framing.UUID, sequence uint64, created, expires time.Time, body []byte) framing.Envelope {
 	return framing.Envelope{
 		MsgID:         id,
@@ -423,7 +597,7 @@ type testPrivateRelayRuntime struct {
 	active     bool
 }
 
-func (r *testPrivateRelayRuntime) Active() bool { return true }
+func (r *testPrivateRelayRuntime) Active() bool { return r.active }
 
 func (r *testPrivateRelayRuntime) Recipients() []string { return r.recipients }
 

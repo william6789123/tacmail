@@ -28,24 +28,97 @@ The public-broadcast-only network degradation exercise is documented in
 
 ## Local interface
 
-The node starts a PIN-protected interface on `http://127.0.0.1:8080`. Set
-`TACMAIL_LOCAL_PIN` to a 6-12 digit PIN before running `go run ./cmd/node`.
-`TACMAIL_DB_DSN` defaults to `file:tacmail.db`; `TACMAIL_BUNDLE_PATH` defaults
-to `tacmail.resil`. An authenticated local page can import an encrypted
-`.resil v2` package, validate it, store it with mode 0600, and activate the
-experimental G2G queue and runtime. Activation requires a valid bundle and a
-private SMTP ingress certificate configuration.
+Start the local control center with:
 
-Configure ingress with `TACMAIL_RELAY_LISTEN`, `TACMAIL_RELAY_TLS_CERT`, and
-`TACMAIL_RELAY_TLS_KEY`. `TACMAIL_RELAY_TLS_MODE` is `implicit` (default,
-port 465) or `starttls` (port 587). Ingress enforces client certificate chain,
-EmailProtection EKU, and CRL validation from the offline bundle. Protect the
-bind address with host firewall policy; do not expose it to untrusted networks.
+```sh
+go run ./cmd/node
+```
+
+It listens only on `http://127.0.0.1:8080`. `TACMAIL_DB_DSN` defaults to
+`file:tacmail.db`; `TACMAIL_BUNDLE_PATH` defaults to `tacmail.resil`. On first
+use, open the URL and create the single local administrator account. Use a
+unique password of at least 12 characters; there is no default account or
+default password. Login attempts are temporarily locked after five failures.
+There is currently no password-reset flow: keep the administrator password
+safe, because it also protects the encrypted mailbox settings.
+
+The **身分包設定** page has two flows:
+
+1. If no `.resil v2` file exists, upload the encrypted package and enter its
+   6-12 digit bundle PIN. The encrypted file is stored with mode `0600`.
+2. If the file already exists (including after a restart), enter its PIN on
+   the Web page to unlock and activate it. The PIN is not saved. The node no
+   longer prompts for the bundle PIN in the terminal.
+
+After activation, open **信箱通道** and add one to five ordered mail accounts.
+Use the provider's SMTP/IMAP hosts, an App Password, port `465` with Implicit
+TLS or `587` with STARTTLS for SMTP, and port `993` with TLS for IMAP. Choose
+the mailbox folder to poll (normally `INBOX`). Saving settings requires the
+local administrator password; App Passwords are encrypted in SQLite with a
+key derived from that password and are not rendered back into the form or
+written to logs. On restart, log in to unlock and resume the saved mailbox
+workers.
+
+Use **寄送 … 自我測試郵件** to queue a Hybrid-signed S/MIME test announcement
+to that account's own address. The sender applies ordered SMTP failover and
+the IMAP poller verifies the returned message before reporting it received;
+**立即檢查收件** triggers a poll without waiting for the background interval.
+The test message is kept out of the official policy-announcement list. Real
+providers may place self-addressed mail in a different folder or apply their
+own filtering, so verify the provider's Sent/Inbox rules if the local status
+remains at "waiting for IMAP". The integration suite uses a local mock and
+never contacts Gmail, Outlook, or an agency mail server.
+
+The default G2G route is Mixnet/private relay and does not use the configured
+Gmail/Outlook mailbox accounts. In **信箱通道**, the local operator can select
+external-mail G2G instead; that option requires an explicit metadata
+acknowledgement and is not anonymous. CMS/S/MIME adds content protection, not
+metadata hiding. The mode selector displays the active route on the G2G page.
+Do not send classified, sensitive, or personal information through this
+prototype.
+
+SMTP/mTLS ingress is optional for mailbox-only testing. To receive private
+Mixnet relay packets, set `TACMAIL_RELAY_LISTEN`,
+`TACMAIL_RELAY_TLS_CERT`, and `TACMAIL_RELAY_TLS_KEY` before starting the
+node. `TACMAIL_RELAY_TLS_MODE` is `implicit` (default, port 465) or `starttls`
+(port 587). Ingress enforces client certificate chain, EmailProtection EKU,
+and CRL validation from the offline bundle. Protect the bind address with
+host firewall policy; do not expose it to untrusted networks.
 MixNode and Dead Drop entries need distinct SMTP envelope recipients; the
 configured smart host must statically route each recipient to the corresponding
 node's private SMTP ingress. Dead Drop entries also specify an
 `smtps://host:465/...` endpoint. Remote Dead Drop packets are delivered through
 configured uplinks and stored locally by the receiving node.
+
+## Mailbox channel
+
+`internal/mailclient` provides ordered multi-account SMTP failover, persistent
+daily send quotas (when configured with the storage quota store), an outbox
+sender, and an IMAP UID poller. SMTP is restricted to port 465 implicit TLS or
+port 587 STARTTLS; IMAP connections always use TLS. Account app passwords stay
+in encrypted local configuration at rest and are redacted from account
+formatting. The node runtime starts and supervises the sender and poller after
+the local operator unlocks the saved configuration.
+
+Mailbox delivery is a separate `outbox_queue` channel and does not consume the
+Mixnet relay queue. The Web control center provides per-channel selections:
+
+- **G2G** defaults to Hybrid PQC over Mixnet/private relay. External-mail G2G
+  can be selected with either the Hybrid-protected packet alone or an
+  additional CMS/S/MIME `enveloped-data` wrapper (AES-256-GCM and RSA-OAEP).
+  CMS requires RSA recipient certificates; certificate chains and CRLs are
+  validated before encryption/decryption.
+- **Public Broadcast** uses Hybrid PQC clear-signed S/MIME. Classical v1 is
+  rejected because the current bundle policy requires v2; public broadcasts
+  are not encrypted with recipient-specific CMS.
+
+When external-mail G2G is selected, the email provider can see the sender and
+recipient mailbox addresses, account identity, timing, and other transport
+metadata. No S/MIME setting can hide those fields from a provider that handles
+the email. Mixnet mode avoids these configured commercial mailbox accounts,
+but does not promise zero metadata to every relay or network observer.
+Configure all channel choices in the authenticated local Web control center;
+the CLI does not accept mailbox credentials.
 
 Headquarters can create an encrypted package with:
 

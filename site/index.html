@@ -23,7 +23,7 @@
           <p class="eyebrow">GO 1.27.5+ · CRYPTO-AGILE · OFFLINE PKI</p>
           <h1>讓每則公開公告<br><span>都能被驗證。</span></h1>
           <p class="lead">
-            TACMAIL 是一個探索簽章公開公告、離線憑證驗證與可靠傳遞的軟體原型。
+            TACMAIL 是一個探索 Hybrid PQC、S/MIME 通道選擇、離線憑證驗證與 SMTP/IMAP 傳遞的軟體原型。
             專注於可驗證性與明確的安全邊界。
           </p>
           <div class="hero-actions">
@@ -44,18 +44,18 @@
       <section class="features" aria-label="設計重點">
         <article class="feature-card">
           <span class="feature-number">01</span>
-          <h2>簽章先驗證</h2>
-          <p>公告在寫入前驗證簽章與信封欄位；不合法或無法驗證的輸入會被拒絕或隔離。</p>
+          <h2>逐通道方案</h2>
+          <p>G2G 可選 Hybrid Mixnet 或外部信箱；Public Broadcast 使用 Hybrid clear-signed S/MIME，不允許 classical 降級。</p>
         </article>
         <article class="feature-card">
           <span class="feature-number">02</span>
-          <h2>離線 PKI</h2>
-          <p>使用本機信任根、憑證鏈與 CRL 進行驗證，不依賴外部 OCSP 查詢。</p>
+          <h2>本機控制中心</h2>
+          <p>首次登入建立本機帳號，可管理 SMTP/IMAP 備援信箱，並使用自我測試郵件驗證簽章收發。</p>
         </article>
         <article class="feature-card">
           <span class="feature-number">03</span>
           <h2>可測試的傳遞</h2>
-          <p>透過單一 TLS SMTP relay 與本機劣化網路演練，檢查公開公告的傳遞及去重行為。</p>
+          <p>以本機 mock SMTP/IMAP 及 Toxiproxy 劣化網路演練，檢查備援、重試、驗證與去重行為。</p>
         </article>
       </section>
 
@@ -66,10 +66,12 @@
         </div>
         <div class="scope-copy">
           <p>
-            本專案涵蓋公開公告驗證，並含實驗性的混網、mTLS SMTP 與 Dead Drop
+            本專案涵蓋公開公告驗證、逐通道 S/MIME 選擇、信箱備援與實驗性的混網、mTLS SMTP 及 Dead Drop
             程式流程。它不是可部署的政府通訊平台，也不應用來傳送機密或個人資料。
           </p>
           <ul>
+            <li>外部信箱模式下，服務商可看見收發信箱、帳號及連線時間；S/MIME 不會隱藏 metadata</li>
+            <li>Mixnet 模式不使用設定中的 Gmail/Outlook 帳號，但不保證對所有中繼或觀察者零 metadata</li>
             <li>中繼批次仍在程序記憶體，重啟可能遺失</li>
             <li>未具備掩護流量排程或經獨立驗證的匿名/GPA 抵抗保證</li>
             <li>GitHub Pages 僅發布資訊頁，不會部署或運行 Go 節點服務</li>

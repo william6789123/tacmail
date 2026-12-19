@@ -9,11 +9,9 @@ import (
 	"time"
 
 	"github.com/william6789123/tacmail/internal/node"
-	"github.com/william6789123/tacmail/internal/provisioning"
 	"github.com/william6789123/tacmail/internal/storage"
 	"github.com/william6789123/tacmail/internal/transport"
 	"github.com/william6789123/tacmail/internal/web"
-	"golang.org/x/crypto/ssh/terminal"
 )
 
 func main() {
@@ -23,10 +21,6 @@ func main() {
 }
 
 func run() error {
-	pin := os.Getenv("TACMAIL_LOCAL_PIN")
-	if pin == "" {
-		return errors.New("set TACMAIL_LOCAL_PIN to a 6-12 digit local PIN")
-	}
 	dsn := os.Getenv("TACMAIL_DB_DSN")
 	if dsn == "" {
 		dsn = "file:tacmail.db"
@@ -68,38 +62,15 @@ func run() error {
 		SMTPListenAddress:  relayListenAddress,
 		SMTPServerTLS:      relayTLS,
 		SMTPIngressTLSMode: relayTLSMode,
-		RequireSMTPIngress: true,
+		RequireSMTPIngress: relayListenAddress != "",
 	})
 	if err != nil {
 		return err
 	}
-	// #nosec G304 G703 -- this encrypted bundle path is selected by the local operator, not remote input.
-	if encrypted, readErr := os.ReadFile(bundlePath); readErr == nil {
-		if _, err := log.Writer().Write([]byte("Enter identity bundle PIN: ")); err != nil {
-			return err
-		}
-		bundlePIN, err := terminal.ReadPassword(int(os.Stdin.Fd()))
-		_, _ = log.Writer().Write([]byte("\n"))
-		if err != nil {
-			return errors.New("read identity bundle PIN from terminal")
-		}
-		bundle, err := provisioning.OpenBundle(encrypted, bundlePIN)
-		if err != nil {
-			return errors.New("identity bundle could not be authenticated or validated")
-		}
-		if err := privateRelay.Activate(bundle); err != nil {
-			provisioning.ClearBundleSecrets(&bundle)
-			return err
-		}
-		provisioning.ClearBundleSecrets(&bundle)
-	} else if !errors.Is(readErr, os.ErrNotExist) {
-		return readErr
-	}
-
 	ui, err := web.New(web.Config{
-		PIN:              pin,
 		Store:            store,
 		PrivateRelay:     privateRelay,
+		Mailboxes:        privateRelay,
 		ProvisioningPath: bundlePath,
 	})
 	if err != nil {

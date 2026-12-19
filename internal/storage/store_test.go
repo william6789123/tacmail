@@ -126,6 +126,61 @@ func TestOpenMigratesLegacyPrivateTrackValues(t *testing.T) {
 	}
 }
 
+func TestOpenAddsMailDeliveryChannelToExistingOutbox(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mail-channel-legacy.db")
+	legacyDB, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = legacyDB.Exec(`CREATE TABLE outbox_queue (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		msg_id TEXT NOT NULL UNIQUE,
+		track TEXT NOT NULL CHECK (track IN ('private_relay', 'public_broadcast')),
+		payload BLOB NOT NULL,
+		retry_count INTEGER NOT NULL DEFAULT 0,
+		next_retry_at TEXT NOT NULL,
+		status TEXT NOT NULL CHECK (status IN ('queued', 'retrying', 'sent', 'failed')),
+		created_at TEXT NOT NULL
+	)`)
+	if err != nil {
+		t.Fatalf("create legacy outbox schema: %v", err)
+	}
+	now := time.Now().UTC()
+	_, err = legacyDB.Exec(
+		`INSERT INTO outbox_queue
+			(msg_id, track, payload, retry_count, next_retry_at, status, created_at)
+		 VALUES (?, ?, ?, 0, ?, ?, ?)`,
+		"cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+		string(framing.TrackPrivateRelay),
+		[]byte(`{"legacy":"relay"}`),
+		now.Format(time.RFC3339Nano),
+		string(OutboxQueued),
+		now.Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		t.Fatalf("insert legacy outbox item: %v", err)
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatalf("Open(legacy database) error = %v", err)
+	}
+	defer store.Close()
+	item, err := store.GetOutboxItem(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("GetOutboxItem(legacy item) error = %v", err)
+	}
+	if item.DeliveryChannel != "relay" {
+		t.Fatalf("legacy delivery channel = %q, want relay", item.DeliveryChannel)
+	}
+	if mailItems, err := store.ListPendingMailOutbox(context.Background(), 10); err != nil || len(mailItems) != 0 {
+		t.Fatalf("ListPendingMailOutbox() = (%d, %v), want no migrated mail", len(mailItems), err)
+	}
+}
+
 func TestCommitBroadcastDeduplicatesAndProtectsSupersedingPolicies(t *testing.T) {
 	store := openTestStore(t)
 	ctx := context.Background()
@@ -234,6 +289,129 @@ func TestOutboxAndQuarantineCRUD(t *testing.T) {
 	}
 	if len(records) != 1 || len(records[0].RawData) != 0 {
 		t.Fatalf("quarantine after empty insert = %+v, want one empty raw record", records)
+	}
+}
+
+func TestMailOutboxAndRelayOutboxRemainSeparate(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	if _, err := store.Enqueue(ctx,
+		"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+		framing.TrackPrivateRelay,
+		[]byte(`{"relay":true}`),
+		now,
+	); err != nil {
+		t.Fatalf("Enqueue(relay) error = %v", err)
+	}
+	mailID, err := store.EnqueueMail(ctx,
+		"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+		framing.TrackPublicBroadcast,
+		[]byte("Content-Type: multipart/signed\r\n\r\nbody"),
+		now,
+	)
+	if err != nil {
+		t.Fatalf("EnqueueMail() error = %v", err)
+	}
+	mailItems, err := store.ListPendingMailOutbox(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListPendingMailOutbox() error = %v", err)
+	}
+	if len(mailItems) != 1 || mailItems[0].ID != mailID ||
+		mailItems[0].DeliveryChannel != "mail" || mailItems[0].Track != framing.TrackPublicBroadcast {
+		t.Fatalf("pending mail items = %#v", mailItems)
+	}
+	state, channel, err := store.GetOutboxDeliveryState(ctx, mailItems[0].MsgID)
+	if err != nil || state != OutboxQueued || channel != "mail" {
+		t.Fatalf("GetOutboxDeliveryState() = (%s, %q, %v)", state, channel, err)
+	}
+	mailCounts, err := store.CountMailOutbox(ctx)
+	if err != nil || mailCounts.Queued != 1 || mailCounts.Sent != 0 {
+		t.Fatalf("CountMailOutbox() = (%+v, %v)", mailCounts, err)
+	}
+	pending, err := store.ListPendingOutbox(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListPendingOutbox() error = %v", err)
+	}
+	if len(pending) != 2 || pending[0].DeliveryChannel != "relay" {
+		t.Fatalf("all outbox items = %#v", pending)
+	}
+	relayItems, err := store.ListPendingRelayOutbox(ctx, 10)
+	if err != nil || len(relayItems) != 1 || relayItems[0].DeliveryChannel != "relay" {
+		t.Fatalf("ListPendingRelayOutbox() = (%d, %v), want one relay item", len(relayItems), err)
+	}
+}
+
+func TestIMAPSyncUIDIsMonotonicAndScopedByMailbox(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	if uid, err := store.GetIMAPLastUID(ctx, "account-a", "Shared/Inbox"); err != nil || uid != 0 {
+		t.Fatalf("initial GetIMAPLastUID() = (%d, %v), want (0, nil)", uid, err)
+	}
+	if err := store.SetIMAPLastUID(ctx, "account-a", "Shared/Inbox", 9); err != nil {
+		t.Fatalf("SetIMAPLastUID(9) error = %v", err)
+	}
+	if err := store.SetIMAPLastUID(ctx, "account-a", "Shared/Inbox", 4); err != nil {
+		t.Fatalf("SetIMAPLastUID(4) error = %v", err)
+	}
+	if uid, err := store.GetIMAPLastUID(ctx, "account-a", "Shared/Inbox"); err != nil || uid != 9 {
+		t.Fatalf("GetIMAPLastUID() = (%d, %v), want (9, nil)", uid, err)
+	}
+	if uid, err := store.GetIMAPLastUID(ctx, "account-b", "Shared/Inbox"); err != nil || uid != 0 {
+		t.Fatalf("different account UID = (%d, %v), want (0, nil)", uid, err)
+	}
+}
+
+func TestPersistentMailQuotaCanBeReservedAndReleased(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	date := time.Now().UTC().Format("2006-01-02")
+	reserved, err := store.ReserveMailQuota(ctx, "primary", date, 1)
+	if err != nil || !reserved {
+		t.Fatalf("ReserveMailQuota(first) = (%t, %v), want (true, nil)", reserved, err)
+	}
+	reserved, err = store.ReserveMailQuota(ctx, "primary", date, 1)
+	if err != nil || reserved {
+		t.Fatalf("ReserveMailQuota(at limit) = (%t, %v), want (false, nil)", reserved, err)
+	}
+	if err := store.ReleaseMailQuota(ctx, "primary", date); err != nil {
+		t.Fatalf("ReleaseMailQuota() error = %v", err)
+	}
+	reserved, err = store.ReserveMailQuota(ctx, "primary", date, 1)
+	if err != nil || !reserved {
+		t.Fatalf("ReserveMailQuota(after release) = (%t, %v), want (true, nil)", reserved, err)
+	}
+	if err := store.ExhaustMailQuota(ctx, "primary", date, 1); err != nil {
+		t.Fatalf("ExhaustMailQuota() error = %v", err)
+	}
+	reserved, err = store.ReserveMailQuota(ctx, "primary", date, 1)
+	if err != nil || reserved {
+		t.Fatalf("ReserveMailQuota(after quota exhaustion) = (%t, %v), want (false, nil)", reserved, err)
+	}
+}
+
+func TestLocalOperatorIsCreatedOnlyOnceAndSettingsAreStored(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	salt := make([]byte, 16)
+	verifier := make([]byte, 32)
+	configSalt := make([]byte, 16)
+	if err := store.CreateLocalOperator(ctx, "local-admin", salt, verifier, configSalt); err != nil {
+		t.Fatalf("CreateLocalOperator() error = %v", err)
+	}
+	if err := store.CreateLocalOperator(ctx, "other-admin", salt, verifier, configSalt); !errors.Is(err, ErrLocalOperatorExists) {
+		t.Fatalf("second CreateLocalOperator() error = %v, want ErrLocalOperatorExists", err)
+	}
+	operator, err := store.GetLocalOperator(ctx)
+	if err != nil || operator.Username != "local-admin" || len(operator.PasswordVerifier) != 32 {
+		t.Fatalf("GetLocalOperator() = (%+v, %v)", operator, err)
+	}
+	if err := store.SetLocalSetting(ctx, "mailbox-config", []byte("encrypted-mail-config")); err != nil {
+		t.Fatalf("SetLocalSetting() error = %v", err)
+	}
+	value, found, err := store.GetLocalSetting(ctx, "mailbox-config")
+	if err != nil || !found || string(value) != "encrypted-mail-config" {
+		t.Fatalf("GetLocalSetting() = (%q, %t, %v)", value, found, err)
 	}
 }
 
