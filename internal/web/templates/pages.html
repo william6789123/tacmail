@@ -18,10 +18,10 @@
       {{if .Error}}<p class="notice notice-error" role="alert">{{.Error}}</p>{{end}}
       <form method="post" action="/login">
         <input type="hidden" name="csrf" value="{{.CSRFToken}}">
-        <label for="username">管理員帳號</label>
-        <input id="username" name="username" type="text" autocomplete="username" required>
-        <label for="password">管理員密碼</label>
-        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <label for="login-username">管理員帳號</label>
+        <input id="login-username" name="username" type="text" autocomplete="username" required>
+        <label for="login-password">管理員密碼</label>
+        <input id="login-password" name="password" type="password" autocomplete="current-password" required>
         <button class="button button-primary" type="submit">登入</button>
       </form>
     </main>
@@ -49,10 +49,10 @@
       {{if .Error}}<p class="notice notice-error" role="alert">{{.Error}}</p>{{end}}
       <form method="post" action="/register">
         <input type="hidden" name="csrf" value="{{.CSRFToken}}">
-        <label for="username">管理員帳號</label>
-        <input id="username" name="username" type="text" minlength="3" maxlength="32" autocomplete="username" required>
-        <label for="password">管理員密碼</label>
-        <input id="password" name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required>
+        <label for="register-username">管理員帳號</label>
+        <input id="register-username" name="username" type="text" minlength="3" maxlength="32" autocomplete="username" required>
+        <label for="register-password">管理員密碼</label>
+        <input id="register-password" name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required>
         <label for="password-confirm">再次輸入密碼</label>
         <input id="password-confirm" name="password_confirm" type="password" minlength="12" maxlength="128" autocomplete="new-password" required>
         <button class="button button-primary" type="submit">建立帳號並繼續</button>
@@ -212,8 +212,8 @@
     {{if .Error}}<p class="notice notice-error" role="alert">{{.Error}}</p>{{end}}
     <form class="bundle-form" method="post" action="/setup">
       <input type="hidden" name="csrf" value="{{.CSRFToken}}">
-      <label for="bundle-pin">身分包 PIN（6-12 位數字）</label>
-      <input id="bundle-pin" name="pin" type="password" inputmode="numeric" pattern="[0-9]{6,12}" minlength="6" maxlength="12" autocomplete="off" required>
+      <label for="bundle-pin-unlock">身分包 PIN（6-12 位數字）</label>
+      <input id="bundle-pin-unlock" name="pin" type="password" inputmode="numeric" pattern="[0-9]{6,12}" minlength="6" maxlength="12" autocomplete="off" required>
       <button class="button button-primary" type="submit">解鎖並啟用</button>
     </form>
   {{end}}
@@ -226,8 +226,8 @@
     <input type="hidden" name="csrf" value="{{.CSRFToken}}">
     <label for="bundle">加密的 .resil v2 身分包</label>
     <input id="bundle" name="bundle" type="file" accept=".resil,application/octet-stream" required>
-    <label for="bundle-pin">身分包 PIN（6-12 位數字）</label>
-    <input id="bundle-pin" name="pin" type="password" inputmode="numeric" pattern="[0-9]{6,12}" minlength="6" maxlength="12" autocomplete="off" required>
+    <label for="bundle-pin-import">身分包 PIN（6-12 位數字）</label>
+    <input id="bundle-pin-import" name="pin" type="password" inputmode="numeric" pattern="[0-9]{6,12}" minlength="6" maxlength="12" autocomplete="off" required>
     <button class="button button-primary" type="submit">驗證並匯入</button>
   </form>
 {{end}}

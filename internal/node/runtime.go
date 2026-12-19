@@ -470,26 +470,9 @@ func (r *Runtime) QueueG2G(ctx context.Context, recipient string, body []byte) (
 	if !ok || !hasDeadDrop {
 		return "", ErrInvalidRecipient
 	}
-	msgID, err := newMessageID()
+	msgID, packet, now, err := r.sealPrivateMessage(fingerprint, body)
 	if err != nil {
-		return "", fmt.Errorf("generate private message ID: %w", err)
-	}
-	now := time.Now().UTC()
-	envelope := framing.Envelope{
-		MsgID:         msgID,
-		ThreadID:      string(msgID),
-		Track:         framing.TrackPrivateRelay,
-		CipherSuiteID: framing.CipherSuiteV2HybridPQC,
-		Seq:           1,
-		CreatedAt:     now,
-		ExpiresAt:     now.Add(24 * time.Hour),
-		SenderID:      r.nodeID,
-		Body:          append([]byte(nil), body...),
-	}
-	defer clear(envelope.Body)
-	packet, err := appcore.SealPrivateRelay(r.provider, fingerprint, envelope)
-	if err != nil {
-		return "", fmt.Errorf("seal private relay message: %w", err)
+		return "", err
 	}
 	hops, err := r.routeFor(deadDrop)
 	if err != nil {
@@ -564,26 +547,9 @@ func (r *Runtime) QueueG2GMail(
 			return "", errors.New("node: CMS/S/MIME recipient certificate must use RSA")
 		}
 	}
-	msgID, err := newMessageID()
+	msgID, packet, now, err := r.sealPrivateMessage(fingerprint, body)
 	if err != nil {
-		return "", fmt.Errorf("generate private mailbox message ID: %w", err)
-	}
-	now := time.Now().UTC()
-	envelope := framing.Envelope{
-		MsgID:         msgID,
-		ThreadID:      string(msgID),
-		Track:         framing.TrackPrivateRelay,
-		CipherSuiteID: framing.CipherSuiteV2HybridPQC,
-		Seq:           1,
-		CreatedAt:     now,
-		ExpiresAt:     now.Add(24 * time.Hour),
-		SenderID:      r.nodeID,
-		Body:          append([]byte(nil), body...),
-	}
-	defer clear(envelope.Body)
-	packet, err := appcore.SealPrivateRelay(r.provider, fingerprint, envelope)
-	if err != nil {
-		return "", fmt.Errorf("seal private mailbox message: %w", err)
+		return "", err
 	}
 	var recipients []*x509.Certificate
 	var pki *cryptocore.OfflinePKI
@@ -609,6 +575,34 @@ func (r *Runtime) QueueG2GMail(
 	}
 	clear(message)
 	return string(msgID), nil
+}
+
+func (r *Runtime) sealPrivateMessage(
+	fingerprint cryptocore.Fingerprint,
+	body []byte,
+) (framing.UUID, []byte, time.Time, error) {
+	msgID, err := newMessageID()
+	if err != nil {
+		return "", nil, time.Time{}, fmt.Errorf("generate private message ID: %w", err)
+	}
+	now := time.Now().UTC()
+	envelope := framing.Envelope{
+		MsgID:         msgID,
+		ThreadID:      string(msgID),
+		Track:         framing.TrackPrivateRelay,
+		CipherSuiteID: framing.CipherSuiteV2HybridPQC,
+		Seq:           1,
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(24 * time.Hour),
+		SenderID:      r.nodeID,
+		Body:          append([]byte(nil), body...),
+	}
+	defer clear(envelope.Body)
+	packet, err := appcore.SealPrivateRelay(r.provider, fingerprint, envelope)
+	if err != nil {
+		return "", nil, time.Time{}, fmt.Errorf("seal private relay message: %w", err)
+	}
+	return msgID, packet, now, nil
 }
 
 func (r *Runtime) ConfigureMailboxes(

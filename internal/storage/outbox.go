@@ -150,127 +150,90 @@ func (s *Store) ListOutbox(ctx context.Context, limit int) ([]OutboxItem, error)
 	if limit <= 0 {
 		return nil, fmt.Errorf("outbox limit must be positive")
 	}
-	db, err := s.database()
-	if err != nil {
-		return nil, err
-	}
-	rows, err := db.QueryContext(ctx,
+	return s.listOutbox(
+		ctx,
+		limit,
 		`SELECT id, msg_id, track, delivery_channel, payload, retry_count, next_retry_at, status, created_at
 		 FROM outbox_queue ORDER BY id LIMIT ?`,
-		limit,
+		"list outbox",
+		"read outbox",
 	)
-	if err != nil {
-		return nil, fmt.Errorf("list outbox: %w", err)
-	}
-	defer rows.Close()
-	items := make([]OutboxItem, 0)
-	for rows.Next() {
-		item, err := scanOutboxItem(rows)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read outbox: %w", err)
-	}
-	return items, nil
 }
 
 func (s *Store) ListPendingOutbox(ctx context.Context, limit int) ([]OutboxItem, error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("outbox limit must be positive")
 	}
-	db, err := s.database()
-	if err != nil {
-		return nil, err
-	}
-	rows, err := db.QueryContext(ctx,
+	return s.listOutbox(
+		ctx,
+		limit,
 		`SELECT id, msg_id, track, delivery_channel, payload, retry_count, next_retry_at, status, created_at
 		 FROM outbox_queue
 		 WHERE status IN (?, ?)
 		 ORDER BY next_retry_at, id
 		 LIMIT ?`,
+		"list pending outbox items",
+		"read pending outbox items",
 		string(OutboxQueued),
 		string(OutboxRetrying),
-		limit,
 	)
-	if err != nil {
-		return nil, fmt.Errorf("list pending outbox items: %w", err)
-	}
-	defer rows.Close()
-	items := make([]OutboxItem, 0)
-	for rows.Next() {
-		item, err := scanOutboxItem(rows)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read pending outbox items: %w", err)
-	}
-	return items, nil
 }
 
 func (s *Store) ListPendingRelayOutbox(ctx context.Context, limit int) ([]OutboxItem, error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("relay outbox limit must be positive")
 	}
-	db, err := s.database()
-	if err != nil {
-		return nil, err
-	}
-	rows, err := db.QueryContext(ctx,
+	return s.listOutbox(
+		ctx,
+		limit,
 		`SELECT id, msg_id, track, delivery_channel, payload, retry_count, next_retry_at, status, created_at
 		 FROM outbox_queue
 		 WHERE delivery_channel = ? AND status IN (?, ?)
 		 ORDER BY next_retry_at, id
 		 LIMIT ?`,
+		"list pending relay outbox items",
+		"read pending relay outbox items",
 		"relay",
 		string(OutboxQueued),
 		string(OutboxRetrying),
-		limit,
 	)
-	if err != nil {
-		return nil, fmt.Errorf("list pending relay outbox items: %w", err)
-	}
-	defer rows.Close()
-	items := make([]OutboxItem, 0)
-	for rows.Next() {
-		item, err := scanOutboxItem(rows)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read pending relay outbox items: %w", err)
-	}
-	return items, nil
 }
 
 func (s *Store) ListPendingMailOutbox(ctx context.Context, limit int) ([]OutboxItem, error) {
 	if limit <= 0 {
 		return nil, fmt.Errorf("mail outbox limit must be positive")
 	}
-	db, err := s.database()
-	if err != nil {
-		return nil, err
-	}
-	rows, err := db.QueryContext(ctx,
+	return s.listOutbox(
+		ctx,
+		limit,
 		`SELECT id, msg_id, track, delivery_channel, payload, retry_count, next_retry_at, status, created_at
 		 FROM outbox_queue
 		 WHERE delivery_channel = ? AND status IN (?, ?)
 		 ORDER BY next_retry_at, id
 		 LIMIT ?`,
+		"list pending mail outbox items",
+		"read pending mail outbox items",
 		"mail",
 		string(OutboxQueued),
 		string(OutboxRetrying),
-		limit,
 	)
+}
+
+func (s *Store) listOutbox(
+	ctx context.Context,
+	limit int,
+	query string,
+	listOperation string,
+	readOperation string,
+	filter ...any,
+) ([]OutboxItem, error) {
+	db, err := s.database()
 	if err != nil {
-		return nil, fmt.Errorf("list pending mail outbox items: %w", err)
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, query, append(filter, limit)...)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", listOperation, err)
 	}
 	defer rows.Close()
 	items := make([]OutboxItem, 0)
@@ -282,7 +245,7 @@ func (s *Store) ListPendingMailOutbox(ctx context.Context, limit int) ([]OutboxI
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("read pending mail outbox items: %w", err)
+		return nil, fmt.Errorf("%s: %w", readOperation, err)
 	}
 	return items, nil
 }
