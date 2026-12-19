@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	cryptorand "crypto/rand"
+	"crypto/rsa"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
@@ -16,6 +17,7 @@ import (
 	"io"
 	"math/big"
 	"net"
+	"net/mail"
 	"sort"
 	"strings"
 	"sync"
@@ -25,6 +27,7 @@ import (
 	appcore "github.com/william6789123/tacmail/internal/app"
 	cryptocore "github.com/william6789123/tacmail/internal/crypto"
 	"github.com/william6789123/tacmail/internal/framing"
+	"github.com/william6789123/tacmail/internal/mailclient"
 	"github.com/william6789123/tacmail/internal/mixnet"
 	"github.com/william6789123/tacmail/internal/provisioning"
 	"github.com/william6789123/tacmail/internal/relay"
@@ -61,6 +64,7 @@ type RuntimeConfig struct {
 	BatchPollInterval  time.Duration
 	DeadDropTTL        time.Duration
 	OutboxPollInterval time.Duration
+	MailSMTPTransport  mailclient.SMTPTransport
 }
 
 type Manager struct {
@@ -77,6 +81,7 @@ type Runtime struct {
 	forwarder          mixnet.RelayForwarder
 	outboundRoutes     map[string]struct{}
 	recipients         map[string]cryptocore.Fingerprint
+	recipientCerts     map[string]*x509.Certificate
 	dropEndpoints      map[string]string
 	configuredNodes    []provisioning.MixNode
 	localAddress       string
@@ -84,6 +89,18 @@ type Runtime struct {
 	localDropRecipient string
 	offlinePKI         *cryptocore.OfflinePKI
 	config             RuntimeConfig
+	mailDecryptor      *mailclient.PKCS7Decryptor
+	mailConfigMu       sync.Mutex
+	mailMu             sync.Mutex
+	mailAccounts       []mailclient.Account
+	mailSender         *mailclient.Sender
+	mailPoller         *mailclient.IMAPPoller
+	mailPolicy         mailclient.ChannelPolicy
+	mailRunContext     context.Context
+	mailCancel         context.CancelFunc
+	mailWorkers        sync.WaitGroup
+	mailSendFailed     bool
+	mailPollFailed     bool
 }
 
 type outboxPayload struct {
@@ -152,6 +169,77 @@ func (m *Manager) QueueG2G(ctx context.Context, recipient string, body []byte) (
 	return runtime.QueueG2G(ctx, recipient, body)
 }
 
+func (m *Manager) QueueG2GMail(
+	ctx context.Context,
+	recipient string,
+	body []byte,
+	protection mailclient.PrivateTunnelProtection,
+) (string, error) {
+	if m == nil {
+		return "", ErrRuntimeUnavailable
+	}
+	runtime := m.active.Load()
+	if runtime == nil {
+		return "", ErrRuntimeUnavailable
+	}
+	return runtime.QueueG2GMail(ctx, recipient, body, protection)
+}
+
+func (m *Manager) ConfigureMailboxes(
+	accounts []mailclient.Account,
+	policy mailclient.ChannelPolicy,
+) error {
+	if m == nil {
+		return ErrRuntimeUnavailable
+	}
+	runtime := m.active.Load()
+	if runtime == nil {
+		return ErrRuntimeUnavailable
+	}
+	return runtime.ConfigureMailboxes(accounts, policy)
+}
+
+func (m *Manager) QueueMailboxTest(ctx context.Context, accountID string) (string, error) {
+	if m == nil {
+		return "", ErrRuntimeUnavailable
+	}
+	runtime := m.active.Load()
+	if runtime == nil {
+		return "", ErrRuntimeUnavailable
+	}
+	return runtime.QueueMailboxTest(ctx, accountID)
+}
+
+func (m *Manager) PollMailbox(ctx context.Context) error {
+	if m == nil {
+		return ErrRuntimeUnavailable
+	}
+	runtime := m.active.Load()
+	if runtime == nil {
+		return ErrRuntimeUnavailable
+	}
+	return runtime.PollMailbox(ctx)
+}
+
+func (m *Manager) MailboxWorkerStatus() mailclient.WorkerStatus {
+	if m == nil {
+		return mailclient.WorkerStatus{}
+	}
+	runtime := m.active.Load()
+	if runtime == nil {
+		return mailclient.WorkerStatus{}
+	}
+	return runtime.MailboxWorkerStatus()
+}
+
+func (m *Manager) SupportsCMSMail() bool {
+	if m == nil {
+		return false
+	}
+	runtime := m.active.Load()
+	return runtime != nil && runtime.SupportsCMSMail()
+}
+
 func (m *Manager) Run(ctx context.Context) error {
 	if m == nil || ctx == nil {
 		return ErrRuntimeUnavailable
@@ -208,9 +296,20 @@ func NewRuntime(bundle provisioning.BundleV2, config RuntimeConfig) (*Runtime, e
 		config.OutboxPollInterval = defaultOutboxPoll
 	}
 
-	provider, offlinePKI, err := provisioning.BuildHybridRuntime(bundle)
+	provider, offlinePKI, identity, err := provisioning.BuildHybridRuntimeWithIdentity(bundle)
 	if err != nil {
 		return nil, fmt.Errorf("build provisioned cryptographic runtime: %w", err)
+	}
+	var mailDecryptor *mailclient.PKCS7Decryptor
+	if _, ok := identity.Certificate.PublicKey.(*rsa.PublicKey); ok {
+		mailDecryptor, err = mailclient.NewPKCS7Decryptor(
+			identity.Certificate,
+			identity.PrivateKey,
+			offlinePKI,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("configure S/MIME mailbox decryption: %w", err)
+		}
 	}
 	processor, err := appcore.NewProcessor(
 		config.Store,
@@ -284,6 +383,7 @@ func NewRuntime(bundle provisioning.BundleV2, config RuntimeConfig) (*Runtime, e
 		return nil, fmt.Errorf("create MixNode: %w", err)
 	}
 	recipients := make(map[string]cryptocore.Fingerprint, len(bundle.TrustStore))
+	recipientCerts := make(map[string]*x509.Certificate, len(bundle.TrustStore))
 	for _, entry := range bundle.TrustStore {
 		fingerprintBytes, err := hex.DecodeString(entry.Fingerprint)
 		if err != nil {
@@ -294,6 +394,23 @@ func NewRuntime(bundle provisioning.BundleV2, config RuntimeConfig) (*Runtime, e
 			return nil, provisioning.ErrInvalidBundle
 		}
 		recipients[entry.NodeID] = fingerprint
+		certificateBlock, rest := pem.Decode([]byte(entry.SignerCertPEM))
+		if certificateBlock == nil || certificateBlock.Type != "CERTIFICATE" ||
+			len(bytes.TrimSpace(rest)) != 0 {
+			return nil, provisioning.ErrInvalidBundle
+		}
+		certificate, err := x509.ParseCertificate(certificateBlock.Bytes)
+		if err != nil {
+			return nil, provisioning.ErrInvalidBundle
+		}
+		if err := offlinePKI.VerifyCertificate(
+			certificate,
+			nil,
+			[]x509.ExtKeyUsage{x509.ExtKeyUsageEmailProtection},
+		); err != nil {
+			return nil, fmt.Errorf("validate mailbox recipient certificate: %w", err)
+		}
+		recipientCerts[entry.NodeID] = certificate
 	}
 	drops := make(map[string]string, len(bundle.MixnetDirectory.DeadDrops))
 	for _, endpoint := range bundle.MixnetDirectory.DeadDrops {
@@ -308,6 +425,7 @@ func NewRuntime(bundle provisioning.BundleV2, config RuntimeConfig) (*Runtime, e
 		forwarder:          forwarder,
 		outboundRoutes:     routes.destinations(),
 		recipients:         recipients,
+		recipientCerts:     recipientCerts,
 		dropEndpoints:      drops,
 		configuredNodes:    append([]provisioning.MixNode(nil), bundle.MixnetDirectory.Nodes...),
 		localAddress:       localAddress,
@@ -315,6 +433,7 @@ func NewRuntime(bundle provisioning.BundleV2, config RuntimeConfig) (*Runtime, e
 		localDropRecipient: localDropRecipient,
 		offlinePKI:         offlinePKI,
 		config:             config,
+		mailDecryptor:      mailDecryptor,
 	}, nil
 }
 
@@ -351,26 +470,9 @@ func (r *Runtime) QueueG2G(ctx context.Context, recipient string, body []byte) (
 	if !ok || !hasDeadDrop {
 		return "", ErrInvalidRecipient
 	}
-	msgID, err := newMessageID()
+	msgID, packet, now, err := r.sealPrivateMessage(fingerprint, body)
 	if err != nil {
-		return "", fmt.Errorf("generate private message ID: %w", err)
-	}
-	now := time.Now().UTC()
-	envelope := framing.Envelope{
-		MsgID:         msgID,
-		ThreadID:      string(msgID),
-		Track:         framing.TrackPrivateRelay,
-		CipherSuiteID: framing.CipherSuiteV2HybridPQC,
-		Seq:           1,
-		CreatedAt:     now,
-		ExpiresAt:     now.Add(24 * time.Hour),
-		SenderID:      r.nodeID,
-		Body:          append([]byte(nil), body...),
-	}
-	defer clear(envelope.Body)
-	packet, err := appcore.SealPrivateRelay(r.provider, fingerprint, envelope)
-	if err != nil {
-		return "", fmt.Errorf("seal private relay message: %w", err)
+		return "", err
 	}
 	hops, err := r.routeFor(deadDrop)
 	if err != nil {
@@ -396,6 +498,323 @@ func (r *Runtime) QueueG2G(ctx context.Context, recipient string, body []byte) (
 	}
 	clear(payload)
 	return string(msgID), nil
+}
+
+func (r *Runtime) QueueG2GMail(
+	ctx context.Context,
+	recipient string,
+	body []byte,
+	protection mailclient.PrivateTunnelProtection,
+) (string, error) {
+	if r == nil || ctx == nil || r.provider == nil || r.store == nil {
+		return "", ErrRuntimeUnavailable
+	}
+	if len(body) == 0 || len(body) > maxPrivateMessageBytes {
+		return "", ErrInvalidMessage
+	}
+	fingerprint, trusted := r.recipients[recipient]
+	certificate := r.recipientCerts[recipient]
+	if !trusted || certificate == nil {
+		return "", ErrInvalidRecipient
+	}
+	recipientEmail := ""
+	for _, candidate := range certificate.EmailAddresses {
+		address, err := mail.ParseAddress(candidate)
+		if err == nil && address.Address == candidate {
+			recipientEmail = candidate
+			break
+		}
+	}
+	if recipientEmail == "" {
+		return "", errors.New("node: recipient certificate has no usable email address")
+	}
+
+	r.mailMu.Lock()
+	if r.mailPolicy.G2GDelivery != mailclient.G2GDeliveryMailbox ||
+		r.mailSender == nil || len(r.mailAccounts) == 0 {
+		r.mailMu.Unlock()
+		return "", errors.New("node: external mailbox G2G delivery is not selected")
+	}
+	if r.mailPolicy.G2GProtection != protection {
+		r.mailMu.Unlock()
+		return "", errors.New("node: requested private-tunnel protection does not match the saved policy")
+	}
+	fromAddress := r.mailAccounts[0].EmailAddress
+	r.mailMu.Unlock()
+
+	if protection == mailclient.PrivateTunnelCMS {
+		if _, ok := certificate.PublicKey.(*rsa.PublicKey); !ok {
+			return "", errors.New("node: CMS/S/MIME recipient certificate must use RSA")
+		}
+	}
+	msgID, packet, now, err := r.sealPrivateMessage(fingerprint, body)
+	if err != nil {
+		return "", err
+	}
+	var recipients []*x509.Certificate
+	var pki *cryptocore.OfflinePKI
+	if protection == mailclient.PrivateTunnelCMS {
+		recipients = []*x509.Certificate{certificate}
+		pki = r.offlinePKI
+	}
+	message, err := mailclient.BuildPrivateTunnelEmail(
+		fromAddress,
+		recipientEmail,
+		packet,
+		protection,
+		recipients,
+		pki,
+	)
+	clear(packet)
+	if err != nil {
+		return "", fmt.Errorf("build private mailbox message: %w", err)
+	}
+	if _, err := r.store.EnqueueMail(ctx, msgID, framing.TrackPrivateRelay, message, now); err != nil {
+		clear(message)
+		return "", fmt.Errorf("enqueue private mailbox message: %w", err)
+	}
+	clear(message)
+	return string(msgID), nil
+}
+
+func (r *Runtime) sealPrivateMessage(
+	fingerprint cryptocore.Fingerprint,
+	body []byte,
+) (framing.UUID, []byte, time.Time, error) {
+	msgID, err := newMessageID()
+	if err != nil {
+		return "", nil, time.Time{}, fmt.Errorf("generate private message ID: %w", err)
+	}
+	now := time.Now().UTC()
+	envelope := framing.Envelope{
+		MsgID:         msgID,
+		ThreadID:      string(msgID),
+		Track:         framing.TrackPrivateRelay,
+		CipherSuiteID: framing.CipherSuiteV2HybridPQC,
+		Seq:           1,
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(24 * time.Hour),
+		SenderID:      r.nodeID,
+		Body:          append([]byte(nil), body...),
+	}
+	defer clear(envelope.Body)
+	packet, err := appcore.SealPrivateRelay(r.provider, fingerprint, envelope)
+	if err != nil {
+		return "", nil, time.Time{}, fmt.Errorf("seal private relay message: %w", err)
+	}
+	return msgID, packet, now, nil
+}
+
+func (r *Runtime) ConfigureMailboxes(
+	accounts []mailclient.Account,
+	policy mailclient.ChannelPolicy,
+) error {
+	if r == nil || r.store == nil || r.processor == nil || len(accounts) == 0 {
+		return ErrRuntimeUnavailable
+	}
+	if err := policy.Validate(); err != nil {
+		return err
+	}
+	if policy.G2GDelivery == mailclient.G2GDeliveryMailbox &&
+		policy.G2GProtection == mailclient.PrivateTunnelCMS &&
+		r.mailDecryptor == nil {
+		return errors.New("node: CMS/S/MIME mailbox delivery requires an RSA recipient identity")
+	}
+	manager, err := mailclient.NewMultiAccountManager(accounts, r.config.MailSMTPTransport, mailclient.ManagerOptions{
+		AllowPrivateTunnel: policy.G2GDelivery == mailclient.G2GDeliveryMailbox,
+		DailyQuotaStore:    r.store,
+	})
+	if err != nil {
+		return err
+	}
+	sender, err := mailclient.NewSender(r.store, manager, mailclient.SenderConfig{})
+	if err != nil {
+		return err
+	}
+	poller, err := mailclient.NewIMAPPoller(
+		accounts,
+		r.store,
+		&mailclient.ProcessorMailHandler{
+			Processor:    r.processor,
+			CMSDecryptor: r.mailDecryptor,
+		},
+		mailclient.IMAPPollerOptions{
+			OnError: func(error) {
+				r.mailMu.Lock()
+				r.mailPollFailed = true
+				r.mailMu.Unlock()
+			},
+			OnSuccess: func() {
+				r.mailMu.Lock()
+				r.mailPollFailed = false
+				r.mailMu.Unlock()
+			},
+		},
+	)
+	if err != nil {
+		return err
+	}
+
+	r.mailConfigMu.Lock()
+	defer r.mailConfigMu.Unlock()
+	r.mailMu.Lock()
+	oldCancel := r.mailCancel
+	r.mailCancel = nil
+	r.mailAccounts = cloneMailAccounts(accounts)
+	r.mailSender = sender
+	r.mailPoller = poller
+	r.mailPolicy = policy
+	r.mailSendFailed = false
+	r.mailPollFailed = false
+	runContext := r.mailRunContext
+	r.mailMu.Unlock()
+	if oldCancel != nil {
+		oldCancel()
+		r.mailWorkers.Wait()
+	}
+	r.mailMu.Lock()
+	if runContext != nil && runContext.Err() == nil && r.mailRunContext == runContext {
+		r.startMailboxWorkersLocked(runContext)
+	}
+	r.mailMu.Unlock()
+	return nil
+}
+
+func (r *Runtime) QueueMailboxTest(ctx context.Context, accountID string) (string, error) {
+	if r == nil || ctx == nil || r.provider == nil || r.store == nil {
+		return "", ErrRuntimeUnavailable
+	}
+	r.mailMu.Lock()
+	var address string
+	for _, account := range r.mailAccounts {
+		if account.ID == accountID {
+			address = account.EmailAddress
+			break
+		}
+	}
+	r.mailMu.Unlock()
+	if address == "" {
+		return "", errors.New("node: selected mailbox account is not configured")
+	}
+	msgID, err := newMessageID()
+	if err != nil {
+		return "", fmt.Errorf("generate mailbox test message ID: %w", err)
+	}
+	now := time.Now().UTC()
+	body := []byte("TACMAIL_MAIL_TEST " + string(msgID))
+	envelope := framing.Envelope{
+		MsgID:         msgID,
+		ThreadID:      "mail-test:" + string(msgID),
+		Track:         framing.TrackPublicBroadcast,
+		CipherSuiteID: framing.CipherSuiteV2HybridPQC,
+		Seq:           1,
+		CreatedAt:     now,
+		ExpiresAt:     now.Add(24 * time.Hour),
+		SenderID:      r.nodeID,
+		Body:          body,
+	}
+	message, err := mailclient.BuildSignedBroadcastEmail(r.provider, envelope, address, address)
+	clear(body)
+	clear(envelope.Body)
+	if err != nil {
+		return "", err
+	}
+	if _, err := r.store.EnqueueMail(ctx, msgID, framing.TrackPublicBroadcast, message, now); err != nil {
+		clear(message)
+		return "", fmt.Errorf("enqueue mailbox test message: %w", err)
+	}
+	clear(message)
+	return string(msgID), nil
+}
+
+func (r *Runtime) PollMailbox(ctx context.Context) error {
+	if r == nil || ctx == nil {
+		return ErrRuntimeUnavailable
+	}
+	r.mailConfigMu.Lock()
+	defer r.mailConfigMu.Unlock()
+	r.mailMu.Lock()
+	poller := r.mailPoller
+	r.mailMu.Unlock()
+	if poller == nil {
+		return errors.New("node: mailbox accounts are not configured")
+	}
+	if err := poller.PollOnce(ctx); err != nil {
+		r.mailMu.Lock()
+		r.mailPollFailed = true
+		r.mailMu.Unlock()
+		return err
+	}
+	r.mailMu.Lock()
+	r.mailPollFailed = false
+	r.mailMu.Unlock()
+	return nil
+}
+
+func (r *Runtime) MailboxWorkerStatus() mailclient.WorkerStatus {
+	if r == nil {
+		return mailclient.WorkerStatus{}
+	}
+	r.mailMu.Lock()
+	defer r.mailMu.Unlock()
+	return mailclient.WorkerStatus{
+		AccountCount:   len(r.mailAccounts),
+		Running:        r.mailCancel != nil,
+		SendFailed:     r.mailSendFailed,
+		PollFailed:     r.mailPollFailed,
+		PrivateEnabled: r.mailPolicy.G2GDelivery == mailclient.G2GDeliveryMailbox,
+	}
+}
+
+func (r *Runtime) SupportsCMSMail() bool {
+	return r != nil && r.mailDecryptor != nil
+}
+
+func cloneMailAccounts(accounts []mailclient.Account) []mailclient.Account {
+	copied := make([]mailclient.Account, len(accounts))
+	for index, account := range accounts {
+		if account.SMTPTLSConfig != nil {
+			account.SMTPTLSConfig = account.SMTPTLSConfig.Clone()
+		}
+		if account.IMAPTLSConfig != nil {
+			account.IMAPTLSConfig = account.IMAPTLSConfig.Clone()
+		}
+		copied[index] = account
+	}
+	return copied
+}
+
+func (r *Runtime) startMailboxWorkersLocked(parent context.Context) {
+	mailContext, cancel := context.WithCancel(parent)
+	r.mailCancel = cancel
+	sender := r.mailSender
+	poller := r.mailPoller
+	r.mailWorkers.Add(2)
+	go func() {
+		defer r.mailWorkers.Done()
+		for {
+			err := sender.Run(mailContext)
+			if mailContext.Err() != nil {
+				return
+			}
+			r.mailMu.Lock()
+			r.mailSendFailed = err != nil
+			r.mailMu.Unlock()
+			select {
+			case <-mailContext.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}()
+	go func() {
+		defer r.mailWorkers.Done()
+		if err := poller.Run(mailContext); err != nil && mailContext.Err() == nil {
+			r.mailMu.Lock()
+			r.mailPollFailed = true
+			r.mailMu.Unlock()
+		}
+	}()
 }
 
 func (r *Runtime) routeFor(deadDrop string) ([]mixnet.Hop, error) {
@@ -427,6 +846,14 @@ func (r *Runtime) Run(ctx context.Context) error {
 		return ErrRuntimeUnavailable
 	}
 	childContext, cancel := context.WithCancel(ctx)
+	r.mailConfigMu.Lock()
+	r.mailMu.Lock()
+	r.mailRunContext = childContext
+	if r.mailSender != nil && r.mailPoller != nil {
+		r.startMailboxWorkersLocked(childContext)
+	}
+	r.mailMu.Unlock()
+	r.mailConfigMu.Unlock()
 	errorsFromWorkers := make(chan error, 4)
 	var listener net.Listener
 	var server interface {
@@ -494,6 +921,17 @@ func (r *Runtime) Run(ctx context.Context) error {
 	case runErr = <-errorsFromWorkers:
 	}
 	cancel()
+	r.mailConfigMu.Lock()
+	r.mailMu.Lock()
+	r.mailRunContext = nil
+	mailCancel := r.mailCancel
+	r.mailCancel = nil
+	r.mailMu.Unlock()
+	if mailCancel != nil {
+		mailCancel()
+		r.mailWorkers.Wait()
+	}
+	r.mailConfigMu.Unlock()
 	if server != nil {
 		if err := server.Close(); err != nil && !errors.Is(err, net.ErrClosed) && runErr == nil {
 			runErr = fmt.Errorf("close private relay SMTP server: %w", err)
@@ -523,13 +961,14 @@ func (r *Runtime) runOutboxWorker(ctx context.Context) error {
 }
 
 func (r *Runtime) deliverDueOutbox(ctx context.Context) error {
-	items, err := r.store.ListPendingOutbox(ctx, 64)
+	items, err := r.store.ListPendingRelayOutbox(ctx, 64)
 	if err != nil {
 		return fmt.Errorf("list private relay outbox: %w", err)
 	}
 	now := time.Now()
 	for _, item := range items {
-		if item.Track != framing.TrackPrivateRelay ||
+		if item.DeliveryChannel != "relay" ||
+			item.Track != framing.TrackPrivateRelay ||
 			(item.Status != storage.OutboxQueued && item.Status != storage.OutboxRetrying) ||
 			item.NextRetryAt.After(now) {
 			continue

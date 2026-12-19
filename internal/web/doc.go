@@ -1,2 +1,2 @@
-// Package web provides the PIN-protected, loopback-only local interface.
+// Package web provides the first-run local account setup and loopback-only control center.
 package web

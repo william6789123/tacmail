@@ -103,7 +103,7 @@ p { line-height: 1.65; }
 .button-quiet:hover { background: #263650; }
 
 .announcement-list { display: grid; gap: 14px; }
-.announcement, .empty-state, .status-card, .protection-card, .notice {
+.announcement, .empty-state, .status-card, .protection-card, .notice, .mail-account {
   border: 1px solid #dfe6f0;
   border-radius: 12px;
   background: #fff;
@@ -169,6 +169,29 @@ time { color: #68768b; font-size: .86rem; }
 .bundle-form label { margin-top: 8px; font-weight: 650; }
 .bundle-form input { width: 100%; border: 1px solid #bdc8d8; border-radius: 8px; padding: 10px; font: inherit; background: #fff; }
 .bundle-form .button { justify-self: start; margin-top: 10px; }
+.bundle-form input[type="text"],
+.bundle-form input[type="email"],
+.bundle-form input[type="password"],
+.bundle-form input[type="number"],
+.bundle-form select {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid #bdc8d8;
+  border-radius: 8px;
+  padding: 10px;
+  font: inherit;
+  background: #fff;
+}
+.mailbox-form { max-width: 780px; }
+.mail-account-list { display: grid; gap: 14px; }
+.mail-account { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.mail-account legend { padding: 0 6px; font-weight: 700; }
+.mail-account label, .mailbox-form > label { display: grid; gap: 6px; font-weight: 600; }
+.mail-account .remove-mail-account { grid-column: 1 / -1; justify-self: start; }
+.checkbox-label { display: flex !important; grid-template-columns: auto 1fr; align-items: flex-start; }
+.checkbox-label input { width: auto !important; margin-top: 5px; }
+.mail-actions { display: flex; flex-wrap: wrap; gap: 10px; margin: 20px 0; }
+.mail-actions form { margin: 0; }
 .login-card label { font-weight: 650; }
 .login-card input[type="password"] { width: 100%; border: 1px solid #bdc8d8; border-radius: 8px; padding: 12px; font: inherit; }
 .login-card .button { margin-top: 8px; }
@@ -179,4 +202,5 @@ time { color: #68768b; font-size: .86rem; }
   .sidebar { flex-direction: row; overflow-x: auto; padding: 10px; }
   .sidebar a { white-space: nowrap; }
   .content { padding: 28px 18px; }
+  .mail-account { grid-template-columns: 1fr; }
 }

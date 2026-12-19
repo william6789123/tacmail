@@ -539,20 +539,27 @@ func BuildHybridProvider(bundle BundleV2) (*cryptocore.HybridProvider, error) {
 }
 
 func BuildHybridRuntime(bundle BundleV2) (*cryptocore.HybridProvider, *cryptocore.OfflinePKI, error) {
+	provider, pki, _, err := BuildHybridRuntimeWithIdentity(bundle)
+	return provider, pki, err
+}
+
+func BuildHybridRuntimeWithIdentity(
+	bundle BundleV2,
+) (*cryptocore.HybridProvider, *cryptocore.OfflinePKI, cryptocore.ClassicalIdentity, error) {
 	if err := bundle.Validate(); err != nil {
-		return nil, nil, err
+		return nil, nil, cryptocore.ClassicalIdentity{}, err
 	}
 	certificates, err := parseCertificatePEM([]byte(bundle.Classical.UserCertPEM))
 	if err != nil || len(certificates) != 1 {
-		return nil, nil, ErrInvalidBundle
+		return nil, nil, cryptocore.ClassicalIdentity{}, ErrInvalidBundle
 	}
 	caCertificates, err := parseCertificatePEM([]byte(bundle.Classical.CABundlePEM))
 	if err != nil {
-		return nil, nil, ErrInvalidBundle
+		return nil, nil, cryptocore.ClassicalIdentity{}, ErrInvalidBundle
 	}
 	crls, err := parseCRLs([]byte(bundle.Classical.InitialCRLPEM))
 	if err != nil {
-		return nil, nil, ErrInvalidBundle
+		return nil, nil, cryptocore.ClassicalIdentity{}, ErrInvalidBundle
 	}
 	pki, intermediates, err := offlinePKIFromCertificates(
 		caCertificates,
@@ -560,43 +567,47 @@ func BuildHybridRuntime(bundle BundleV2) (*cryptocore.HybridProvider, *cryptocor
 		time.Duration(bundle.Policy.ClockSkewSeconds)*time.Second,
 	)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create bundle offline PKI: %w", err)
+		return nil, nil, cryptocore.ClassicalIdentity{}, fmt.Errorf("create bundle offline PKI: %w", err)
 	}
 	trust, err := cryptocore.NewTrustStore(pki)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create bundle trust store: %w", err)
+		return nil, nil, cryptocore.ClassicalIdentity{}, fmt.Errorf("create bundle trust store: %w", err)
 	}
 	for _, entry := range bundle.TrustStore {
 		peerCertificates, err := parseCertificatePEM([]byte(entry.SignerCertPEM))
 		if err != nil || len(peerCertificates) != 1 {
-			return nil, nil, ErrInvalidBundle
+			return nil, nil, cryptocore.ClassicalIdentity{}, ErrInvalidBundle
 		}
 		if _, err := trust.AddHybridKey(entry.PublicKey, peerCertificates[0]); err != nil {
-			return nil, nil, fmt.Errorf("load trusted peer certificate: %w", err)
+			return nil, nil, cryptocore.ClassicalIdentity{}, fmt.Errorf("load trusted peer certificate: %w", err)
 		}
 	}
 	privateKey, err := parsePrivateKeyPEM([]byte(bundle.Classical.UserKeyPEM))
 	if err != nil {
-		return nil, nil, ErrInvalidBundle
+		return nil, nil, cryptocore.ClassicalIdentity{}, ErrInvalidBundle
 	}
 	keyPair, err := bundle.PQCIdentity.HybridKeyPair()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, cryptocore.ClassicalIdentity{}, err
+	}
+	if _, err := trust.AddHybridKey(keyPair.Public, certificates[0]); err != nil {
+		return nil, nil, cryptocore.ClassicalIdentity{}, fmt.Errorf("trust local hybrid identity: %w", err)
+	}
+	identity := cryptocore.ClassicalIdentity{
+		Certificate: certificates[0],
+		PrivateKey:  privateKey,
+		Chain:       intermediates,
 	}
 	provider, err := cryptocore.NewHybridProvider(
 		keyPair,
-		cryptocore.ClassicalIdentity{
-			Certificate: certificates[0],
-			PrivateKey:  privateKey,
-			Chain:       intermediates,
-		},
+		identity,
 		trust,
 		cryptocore.Policy{RequireHybridPQC: true},
 	)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create hybrid provider from bundle: %w", err)
+		return nil, nil, cryptocore.ClassicalIdentity{}, fmt.Errorf("create hybrid provider from bundle: %w", err)
 	}
-	return provider, pki, nil
+	return provider, pki, identity, nil
 }
 
 func validateTrustStore(entries []TrustEntry, pki *cryptocore.OfflinePKI) error {

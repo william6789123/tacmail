@@ -2,9 +2,7 @@ package web
 
 import (
 	"context"
-	"crypto/pbkdf2"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
 	"encoding/base64"
@@ -22,15 +20,14 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
+	"github.com/william6789123/tacmail/internal/mailclient"
 	"github.com/william6789123/tacmail/internal/provisioning"
 	"github.com/william6789123/tacmail/internal/storage"
 )
 
 const (
 	sessionCookieName = "tacmail_session"
-	pinIterations     = 310_000
 	sessionMaxAge     = 8 * time.Hour
 	loginLockDuration = 5 * time.Minute
 	messageLimit      = 500
@@ -61,19 +58,18 @@ type PrivateRelayRuntime interface {
 }
 
 type Config struct {
-	PIN              string
-	Store            DashboardStore
+	Store            *storage.Store
 	PrivateRelay     PrivateRelayRuntime
+	Mailboxes        MailboxRuntime
 	SessionTTL       time.Duration
 	ProvisioningPath string
 }
 
 type Server struct {
-	store            DashboardStore
+	store            *storage.Store
 	privateRelay     PrivateRelayRuntime
+	mailboxes        MailboxRuntime
 	provisioningPath string
-	pinSalt          []byte
-	pinDigest        []byte
 	sessionTTL       time.Duration
 	templates        *template.Template
 	static           http.Handler
@@ -82,6 +78,9 @@ type Server struct {
 	sessions          map[string]session
 	failedLoginCount  int
 	loginBlockedUntil time.Time
+	mailConfigError   bool
+	mailChannelPolicy mailclient.ChannelPolicy
+	mailAccounts      []mailclient.Account
 }
 
 type session struct {
@@ -100,10 +99,22 @@ type pageData struct {
 	QuarantineCount int
 	SetupComplete   bool
 	SetupEnabled    bool
+	BundleActive    bool
 	G2GEnabled      bool
 	Recipients      []string
 	MessageID       string
 	ForwardFailures uint64
+	MailReady       bool
+	MailAccounts    []mailboxAccountView
+	MailStatus      mailclient.WorkerStatus
+	MailQueuedCount int
+	MailSentCount   int
+	MailFailedCount int
+	MailTestID      string
+	MailTestStatus  string
+	ChannelPolicy   mailclient.ChannelPolicy
+	G2GUsesMailbox  bool
+	MailConfigError bool
 }
 
 type announcement struct {
@@ -113,8 +124,29 @@ type announcement struct {
 	Status    string
 }
 
+type MailboxRuntime interface {
+	ConfigureMailboxes([]mailclient.Account, mailclient.ChannelPolicy) error
+	QueueMailboxTest(context.Context, string) (string, error)
+	QueueG2GMail(context.Context, string, []byte, mailclient.PrivateTunnelProtection) (string, error)
+	PollMailbox(context.Context) error
+	MailboxWorkerStatus() mailclient.WorkerStatus
+	SupportsCMSMail() bool
+}
+
+type mailboxAccountView struct {
+	ID           string
+	EmailAddress string
+	SMTPHostPort string
+	SMTPMode     string
+	IMAPHostPort string
+	IMAPMailbox  string
+	Username     string
+	DialTimeout  int
+	DailyQuota   int
+}
+
 func New(config Config) (*Server, error) {
-	if config.Store == nil || !validPIN(config.PIN) {
+	if config.Store == nil {
 		return nil, ErrInvalidConfig
 	}
 	if config.SessionTTL == 0 {
@@ -124,14 +156,6 @@ func New(config Config) (*Server, error) {
 		return nil, ErrInvalidConfig
 	}
 
-	salt := make([]byte, 32)
-	if _, err := rand.Read(salt); err != nil {
-		return nil, fmt.Errorf("web: generate PIN salt: %w", err)
-	}
-	digest, err := derivePIN(config.PIN, salt)
-	if err != nil {
-		return nil, fmt.Errorf("web: derive PIN verifier: %w", err)
-	}
 	parsedTemplates, err := template.ParseFS(embeddedFiles, "templates/*.html")
 	if err != nil {
 		return nil, fmt.Errorf("web: parse embedded templates: %w", err)
@@ -144,9 +168,8 @@ func New(config Config) (*Server, error) {
 	return &Server{
 		store:            config.Store,
 		privateRelay:     config.PrivateRelay,
+		mailboxes:        config.Mailboxes,
 		provisioningPath: config.ProvisioningPath,
-		pinSalt:          salt,
-		pinDigest:        digest,
 		sessionTTL:       config.SessionTTL,
 		templates:        parsedTemplates,
 		static:           http.StripPrefix("/static/", http.FileServer(http.FS(staticFiles))),
@@ -167,9 +190,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.URL.Path {
 	case "/":
-		http.Redirect(w, r, "/broadcasts", http.StatusSeeOther)
+		http.Redirect(w, r, "/login", http.StatusSeeOther)
 	case "/login":
 		s.login(w, r)
+	case "/register":
+		s.register(w, r)
 	case "/logout":
 		s.logout(w, r)
 	case "/broadcasts":
@@ -182,6 +207,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.status(w, r)
 	case "/setup":
 		s.setup(w, r)
+	case "/mailboxes":
+		s.mailboxesPage(w, r)
+	case "/mailboxes/save":
+		s.saveMailboxes(w, r)
+	case "/mailboxes/test":
+		s.sendMailboxTest(w, r)
+	case "/mailboxes/poll":
+		s.pollMailbox(w, r)
 	default:
 		http.NotFound(w, r)
 	}
@@ -215,6 +248,13 @@ func (s *Server) ListenAndServe(address string) error {
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
+		if _, err := s.store.GetLocalOperator(r.Context()); errors.Is(err, storage.ErrLocalOperatorNotFound) {
+			http.Redirect(w, r, "/register", http.StatusSeeOther)
+			return
+		} else if err != nil {
+			s.internalError(w, "read local account", err)
+			return
+		}
 		if current, ok := s.getSession(r); ok && current.authenticated {
 			http.Redirect(w, r, "/broadcasts", http.StatusSeeOther)
 			return
@@ -229,7 +269,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		}
 		s.render(w, "login", pageData{Title: "本機登入", CSRFToken: current.csrfToken})
 	case http.MethodPost:
-		r.Body = http.MaxBytesReader(w, r.Body, 1024)
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
 		if err := r.ParseForm(); err != nil {
 			http.Error(w, "登入資料格式無效。", http.StatusBadRequest)
 			return
@@ -243,17 +283,39 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "登入暫時受限，請稍後重試。", http.StatusTooManyRequests)
 			return
 		}
-		if !s.verifyPIN(r.Form.Get("pin")) {
+		operator, operatorErr := s.store.GetLocalOperator(r.Context())
+		valid := false
+		var configKey []byte
+		if operatorErr == nil {
+			passwordValid := verifyLocalPassword(operator, r.Form.Get("password"))
+			usernameValid := subtle.ConstantTimeCompare(
+				[]byte(operator.Username),
+				[]byte(r.Form.Get("username")),
+			) == 1
+			valid = passwordValid && usernameValid
+			if valid {
+				configKey = deriveMailboxConfigKey(operator, r.Form.Get("password"))
+			}
+			clearLocalOperator(&operator)
+		}
+		if !valid {
+			clear(configKey)
 			blocked := s.recordFailedLogin()
 			status := http.StatusUnauthorized
-			message := "PIN 不正確。"
+			message := "帳號或密碼不正確。"
 			if blocked {
 				status = http.StatusTooManyRequests
-				message = "PIN 錯誤次數過多，登入已鎖定 5 分鐘。"
+				message = "登入失敗次數過多，已鎖定 5 分鐘。"
 			}
-			s.renderStatus(w, "login", pageData{Title: "本機登入", Error: message, CSRFToken: current.csrfToken}, status)
+			s.renderStatus(w, "login", pageData{
+				Title:     "本機登入",
+				Error:     message,
+				CSRFToken: current.csrfToken,
+			}, status)
 			return
 		}
+		s.unlockMailboxConfig(r.Context(), configKey)
+		clear(configKey)
 		s.resetFailedLogins()
 		s.deleteSession(r)
 		_, cookie, err := s.createSession(true)
@@ -263,6 +325,84 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		}
 		http.SetCookie(w, cookie)
 		destination := "/broadcasts"
+		if s.provisioningPath != "" && !s.bundleExists() {
+			destination = "/setup"
+		} else {
+			destination = "/mailboxes"
+		}
+		http.Redirect(w, r, destination, http.StatusSeeOther)
+	default:
+		methodNotAllowed(w, http.MethodGet, http.MethodPost)
+	}
+}
+
+func (s *Server) register(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		if _, err := s.store.GetLocalOperator(r.Context()); err == nil {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		} else if !errors.Is(err, storage.ErrLocalOperatorNotFound) {
+			s.internalError(w, "read local account", err)
+			return
+		}
+		current, cookie, err := s.ensureSession(r)
+		if err != nil {
+			s.internalError(w, "create registration session", err)
+			return
+		}
+		if cookie != nil {
+			http.SetCookie(w, cookie)
+		}
+		s.render(w, "register", pageData{
+			Title:     "建立本機管理員",
+			CSRFToken: current.csrfToken,
+		})
+	case http.MethodPost:
+		r.Body = http.MaxBytesReader(w, r.Body, 4096)
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "建立帳號的資料格式無效。", http.StatusBadRequest)
+			return
+		}
+		current, ok := s.getSession(r)
+		if !ok || current.authenticated || !s.validCSRF(r, current) || !sameOrigin(r) {
+			http.Error(w, "建立帳號的請求已拒絕。", http.StatusForbidden)
+			return
+		}
+		if _, err := s.store.GetLocalOperator(r.Context()); err == nil {
+			http.Error(w, "本機管理員帳號已建立。", http.StatusConflict)
+			return
+		} else if !errors.Is(err, storage.ErrLocalOperatorNotFound) {
+			s.internalError(w, "check initial account state", err)
+			return
+		}
+		username := r.Form.Get("username")
+		password := r.Form.Get("password")
+		if !validUsername(username) || !validLocalPassword(password) ||
+			password != r.Form.Get("password_confirm") {
+			s.renderStatus(w, "register", pageData{
+				Title:     "建立本機管理員",
+				CSRFToken: current.csrfToken,
+				Error:     "帳號格式無效、密碼不足 12 個字元，或兩次密碼不一致。",
+			}, http.StatusBadRequest)
+			return
+		}
+		if err := createLocalOperator(r.Context(), s.store, username, password); err != nil {
+			if errors.Is(err, storage.ErrLocalOperatorExists) {
+				http.Error(w, "本機管理員帳號已建立。", http.StatusConflict)
+				return
+			}
+			s.internalError(w, "create local account", err)
+			return
+		}
+		s.deleteSession(r)
+		_, cookie, err := s.createSession(true)
+		if err != nil {
+			s.internalError(w, "create authenticated session", err)
+			return
+		}
+		http.SetCookie(w, cookie)
+		destination := "/mailboxes"
 		if s.provisioningPath != "" && !s.bundleExists() {
 			destination = "/setup"
 		}
@@ -320,6 +460,9 @@ func (s *Server) broadcasts(w http.ResponseWriter, r *http.Request) {
 	items := make([]announcement, 0, len(messages))
 	for _, message := range messages {
 		envelope := message.Envelope
+		if strings.HasPrefix(envelope.ThreadID, "mail-test:") {
+			continue
+		}
 		item := announcement{
 			CreatedAt: envelope.CreatedAt.UTC().Format("2006-01-02 15:04 UTC"),
 			Body:      string(envelope.Body),
@@ -353,12 +496,15 @@ func (s *Server) g2g(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	policy := s.channelPolicy()
 	s.render(w, "g2g", pageData{
-		Title:      "政府匿名通聯",
-		Active:     "g2g",
-		CSRFToken:  current.csrfToken,
-		G2GEnabled: s.g2gEnabled(),
-		Recipients: s.privateRelayRecipients(),
+		Title:          "政府匿名通聯",
+		Active:         "g2g",
+		CSRFToken:      current.csrfToken,
+		G2GEnabled:     s.g2gEnabled(),
+		Recipients:     s.privateRelayRecipients(),
+		ChannelPolicy:  policy,
+		G2GUsesMailbox: policy.G2GDelivery == mailclient.G2GDeliveryMailbox,
 	})
 }
 
@@ -386,38 +532,60 @@ func (s *Server) sendG2G(w http.ResponseWriter, r *http.Request) {
 	}
 	recipient := r.Form.Get("recipient")
 	body := []byte(r.Form.Get("message"))
+	policy := s.channelPolicy()
 	if len(body) == 0 || len(body) > 2048 || !containsString(s.privateRelayRecipients(), recipient) {
 		clear(body)
 		s.renderStatus(w, "g2g", pageData{
-			Title:      "政府匿名通聯",
-			Active:     "g2g",
-			CSRFToken:  current.csrfToken,
-			G2GEnabled: true,
-			Recipients: s.privateRelayRecipients(),
-			Error:      "請選擇有效收件單位並輸入不超過 2048 位元組的訊息。",
+			Title:          "政府匿名通聯",
+			Active:         "g2g",
+			CSRFToken:      current.csrfToken,
+			G2GEnabled:     true,
+			Recipients:     s.privateRelayRecipients(),
+			ChannelPolicy:  policy,
+			G2GUsesMailbox: policy.G2GDelivery == mailclient.G2GDeliveryMailbox,
+			Error:          "請選擇有效收件單位並輸入不超過 2048 位元組的訊息。",
 		}, http.StatusBadRequest)
 		return
 	}
-	messageID, err := s.privateRelay.QueueG2G(r.Context(), recipient, body)
+	var messageID string
+	var err error
+	if policy.G2GDelivery == mailclient.G2GDeliveryMailbox {
+		if s.mailboxes == nil {
+			err = errors.New("mailbox G2G delivery is unavailable")
+		} else {
+			messageID, err = s.mailboxes.QueueG2GMail(
+				r.Context(),
+				recipient,
+				body,
+				policy.G2GProtection,
+			)
+		}
+	} else {
+		messageID, err = s.privateRelay.QueueG2G(r.Context(), recipient, body)
+	}
 	clear(body)
 	if err != nil {
 		s.renderStatus(w, "g2g", pageData{
-			Title:      "政府匿名通聯",
-			Active:     "g2g",
-			CSRFToken:  current.csrfToken,
-			G2GEnabled: true,
-			Recipients: s.privateRelayRecipients(),
-			Error:      "目前無法安全排入傳送佇列；訊息未送出。",
+			Title:          "政府匿名通聯",
+			Active:         "g2g",
+			CSRFToken:      current.csrfToken,
+			G2GEnabled:     true,
+			Recipients:     s.privateRelayRecipients(),
+			ChannelPolicy:  policy,
+			G2GUsesMailbox: policy.G2GDelivery == mailclient.G2GDeliveryMailbox,
+			Error:          "目前無法安全排入傳送佇列；訊息未送出。",
 		}, http.StatusServiceUnavailable)
 		return
 	}
 	s.render(w, "g2g", pageData{
-		Title:      "政府匿名通聯",
-		Active:     "g2g",
-		CSRFToken:  current.csrfToken,
-		G2GEnabled: true,
-		Recipients: s.privateRelayRecipients(),
-		MessageID:  messageID,
+		Title:          "政府匿名通聯",
+		Active:         "g2g",
+		CSRFToken:      current.csrfToken,
+		G2GEnabled:     true,
+		Recipients:     s.privateRelayRecipients(),
+		ChannelPolicy:  policy,
+		G2GUsesMailbox: policy.G2GDelivery == mailclient.G2GDeliveryMailbox,
+		MessageID:      messageID,
 	})
 }
 
@@ -494,26 +662,36 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 			Active:        "setup",
 			CSRFToken:     current.csrfToken,
 			SetupComplete: s.bundleExists(),
+			BundleActive:  s.g2gEnabled(),
 		})
 	case http.MethodPost:
 		current, ok := s.requireSession(w, r)
 		if !ok {
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 21<<20)
-		if err := r.ParseMultipartForm(1 << 20); err != nil {
-			http.Error(w, "上傳資料無效或超過大小限制。", http.StatusBadRequest)
-			return
-		}
-		if r.MultipartForm != nil {
-			defer r.MultipartForm.RemoveAll()
+		existingBundle := s.bundleExists()
+		if existingBundle {
+			r.Body = http.MaxBytesReader(w, r.Body, 4096)
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, "解鎖資料格式無效。", http.StatusBadRequest)
+				return
+			}
+		} else {
+			r.Body = http.MaxBytesReader(w, r.Body, 21<<20)
+			if err := r.ParseMultipartForm(1 << 20); err != nil {
+				http.Error(w, "上傳資料無效或超過大小限制。", http.StatusBadRequest)
+				return
+			}
+			if r.MultipartForm != nil {
+				defer r.MultipartForm.RemoveAll()
+			}
 		}
 		if !s.validCSRF(r, current) || !sameOrigin(r) {
-			http.Error(w, "匯入請求已拒絕。", http.StatusForbidden)
+			http.Error(w, "身分包請求已拒絕。", http.StatusForbidden)
 			return
 		}
-		if s.bundleExists() {
-			http.Error(w, "本機已存在身分包；不允許覆寫。", http.StatusConflict)
+		if existingBundle {
+			s.unlockStoredBundle(w, r, current)
 			return
 		}
 		file, _, err := r.FormFile("bundle")
@@ -563,16 +741,83 @@ func (s *Server) setup(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if err := s.activateCachedMailboxes(); err != nil {
+			log.Print("web: saved mailbox configuration could not be activated")
+		}
 		s.render(w, "setup", pageData{
 			Title:         "首次啟用",
 			Active:        "setup",
 			CSRFToken:     current.csrfToken,
 			SetupComplete: true,
 			G2GEnabled:    s.g2gEnabled(),
+			BundleActive:  s.g2gEnabled(),
 		})
 	default:
 		methodNotAllowed(w, http.MethodGet, http.MethodPost)
 	}
+}
+
+func (s *Server) unlockStoredBundle(w http.ResponseWriter, r *http.Request, current session) {
+	if s.g2gEnabled() {
+		http.Redirect(w, r, "/mailboxes", http.StatusSeeOther)
+		return
+	}
+	// #nosec G304 G703 -- this path is set by local node configuration, not remote input.
+	encrypted, err := os.ReadFile(s.provisioningPath)
+	if err != nil {
+		s.internalError(w, "read stored encrypted identity bundle", err)
+		return
+	}
+	if len(encrypted) > 20<<20 {
+		http.Error(w, "身分包超過大小限制。", http.StatusRequestEntityTooLarge)
+		return
+	}
+	pin := []byte(r.FormValue("pin"))
+	bundle, err := provisioning.OpenBundle(encrypted, pin)
+	clear(pin)
+	if err != nil {
+		s.renderStatus(w, "setup", pageData{
+			Title:         "首次啟用",
+			Active:        "setup",
+			CSRFToken:     current.csrfToken,
+			SetupComplete: true,
+			BundleActive:  false,
+			Error:         "身分包 PIN 錯誤或檔案驗證失敗；節點未啟用。",
+		}, http.StatusBadRequest)
+		return
+	}
+	defer provisioning.ClearBundleSecrets(&bundle)
+	if s.privateRelay == nil {
+		s.renderStatus(w, "setup", pageData{
+			Title:         "首次啟用",
+			Active:        "setup",
+			CSRFToken:     current.csrfToken,
+			SetupComplete: true,
+			Error:         "本機節點 runtime 尚未設定；身分包未啟用。",
+		}, http.StatusServiceUnavailable)
+		return
+	}
+	if err := s.privateRelay.Activate(bundle); err != nil {
+		s.renderStatus(w, "setup", pageData{
+			Title:         "首次啟用",
+			Active:        "setup",
+			CSRFToken:     current.csrfToken,
+			SetupComplete: true,
+			Error:         "身分包有效，但本機 runtime 無法啟用；檔案仍安全保留。",
+		}, http.StatusBadRequest)
+		return
+	}
+	if err := s.activateCachedMailboxes(); err != nil {
+		log.Print("web: saved mailbox configuration could not be activated")
+	}
+	s.render(w, "setup", pageData{
+		Title:         "首次啟用",
+		Active:        "setup",
+		CSRFToken:     current.csrfToken,
+		SetupComplete: true,
+		G2GEnabled:    s.g2gEnabled(),
+		BundleActive:  s.g2gEnabled(),
+	})
 }
 
 func (s *Server) bundleExists() bool {
@@ -671,14 +916,6 @@ func (s *Server) validCSRF(r *http.Request, current session) bool {
 	return subtle.ConstantTimeCompare([]byte(current.csrfToken), []byte(token)) == 1
 }
 
-func (s *Server) verifyPIN(pin string) bool {
-	candidate, err := derivePIN(pin, s.pinSalt)
-	if err != nil {
-		return false
-	}
-	return subtle.ConstantTimeCompare(candidate, s.pinDigest) == 1
-}
-
 func (s *Server) isLoginBlocked() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -718,25 +955,9 @@ func (s *Server) renderStatus(w http.ResponseWriter, name string, data pageData,
 	}
 }
 
-func (s *Server) internalError(w http.ResponseWriter, operation string, err error) {
-	log.Printf("web: %s: %q", operation, err.Error())
+func (s *Server) internalError(w http.ResponseWriter, _ string, err error) {
+	log.Printf("web: internal operation failed (%T)", err)
 	http.Error(w, "目前無法讀取資料，請稍後重試。", http.StatusInternalServerError)
-}
-
-func validPIN(pin string) bool {
-	if len(pin) < 6 || len(pin) > 12 {
-		return false
-	}
-	for _, character := range pin {
-		if !unicode.IsDigit(character) || character > unicode.MaxASCII {
-			return false
-		}
-	}
-	return true
-}
-
-func derivePIN(pin string, salt []byte) ([]byte, error) {
-	return pbkdf2.Key(sha256.New, pin, salt, pinIterations, sha256.Size)
 }
 
 func randomToken() (string, error) {

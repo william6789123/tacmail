@@ -13,14 +13,49 @@
     <main class="login-card">
       <a class="brand" href="/login">TACMAIL</a>
       <p class="eyebrow">僅限本機使用</p>
-      <h1>登入本機介面</h1>
-      <p>此介面只監聽本機回環位址。請勿在共用或不受信任的裝置輸入 PIN。</p>
+      <h1>登入控制中心</h1>
+      <p>此介面只監聽本機回環位址。請勿在共用或不受信任的裝置輸入管理員密碼。</p>
       {{if .Error}}<p class="notice notice-error" role="alert">{{.Error}}</p>{{end}}
       <form method="post" action="/login">
         <input type="hidden" name="csrf" value="{{.CSRFToken}}">
-        <label for="pin">本機 PIN</label>
-        <input id="pin" name="pin" type="password" inputmode="numeric" pattern="[0-9]{6,12}" minlength="6" maxlength="12" autocomplete="current-password" required>
+        <label for="login-username">管理員帳號</label>
+        <input id="login-username" name="username" type="text" autocomplete="username" required>
+        <label for="login-password">管理員密碼</label>
+        <input id="login-password" name="password" type="password" autocomplete="current-password" required>
         <button class="button button-primary" type="submit">登入</button>
+      </form>
+    </main>
+  </body>
+</html>
+{{end}}
+
+{{define "register"}}
+<!doctype html>
+<html lang="zh-Hant">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>{{.Title}} · TACMAIL</title>
+    <link rel="stylesheet" href="/static/app.css">
+    <script defer src="/static/app.js"></script>
+  </head>
+  <body class="login-page">
+    <main class="login-card">
+      <a class="brand" href="/">TACMAIL</a>
+      <p class="eyebrow">首次啟用 · 僅本機</p>
+      <h1>建立管理員帳號</h1>
+      <p>請先建立本機唯一的管理員帳號。密碼用於登入與加密保存信箱 App Password，至少 12 個字元。</p>
+      {{if .Error}}<p class="notice notice-error" role="alert">{{.Error}}</p>{{end}}
+      <form method="post" action="/register">
+        <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+        <label for="register-username">管理員帳號</label>
+        <input id="register-username" name="username" type="text" minlength="3" maxlength="32" autocomplete="username" required>
+        <label for="register-password">管理員密碼</label>
+        <input id="register-password" name="password" type="password" minlength="12" maxlength="128" autocomplete="new-password" required>
+        <label for="password-confirm">再次輸入密碼</label>
+        <input id="password-confirm" name="password_confirm" type="password" minlength="12" maxlength="128" autocomplete="new-password" required>
+        <button class="button button-primary" type="submit">建立帳號並繼續</button>
       </form>
     </main>
   </body>
@@ -51,6 +86,7 @@
         <a href="/broadcasts" {{if eq .Active "broadcasts"}}aria-current="page"{{end}}>官方政策公告</a>
         <a href="/g2g" {{if eq .Active "g2g"}}aria-current="page"{{end}}>政府匿名通聯</a>
         <a href="/status" {{if eq .Active "status"}}aria-current="page"{{end}}>通道與隔離區</a>
+        <a href="/mailboxes" {{if eq .Active "mailboxes"}}aria-current="page"{{end}}>信箱通道</a>
         {{if .SetupEnabled}}<a href="/setup" {{if eq .Active "setup"}}aria-current="page"{{end}}>身分包設定</a>{{end}}
       </nav>
       <main class="content">
@@ -96,7 +132,12 @@
 {{if .G2GEnabled}}
 <section class="notice notice-warning">
   <h2>研究原型功能已啟用</h2>
-  <p>此節點會使用已載入的身分與靜態路由，將訊息加密並加入本機傳輸佇列。這不代表訊息已送達，也不構成對全球被動監聽者的匿名性保證。</p>
+  {{if .G2GUsesMailbox}}
+  <p>目前使用外部信箱傳輸：訊息有 Hybrid 加密{{if eq .ChannelPolicy.G2GProtection "cms-smime"}}及 CMS/S/MIME 封裝{{end}}，但信箱服務商可看見收發地址、帳號與連線時間。此模式不是匿名通訊。</p>
+  {{else}}
+  <p>目前使用 Mixnet/private relay，不透過已設定的 Gmail／Outlook 帳號；Mixnet hop 仍需依部署與威脅模型評估，不保證對所有中繼或觀察者零 metadata。</p>
+  {{end}}
+  <p>訊息會使用 Hybrid PQC 保護並排入本機佇列；排隊不代表已送達。</p>
 </section>
 {{if .Error}}<p class="notice notice-error" role="alert">{{.Error}}</p>{{end}}
 {{if .MessageID}}<p class="notice">已加入傳輸佇列；訊息識別碼：{{.MessageID}}。送達狀態尚未確認。</p>{{end}}
@@ -109,7 +150,7 @@
   </select>
   <label for="g2g-message">訊息（最多 2048 位元組）</label>
   <textarea id="g2g-message" name="message" rows="8" maxlength="2048" required></textarea>
-  <button class="button button-primary" type="submit">加密並加入佇列</button>
+  <button class="button button-primary" type="submit">依目前通道方案加密並排隊</button>
 </form>
 {{else}}
 <section class="notice notice-warning">
@@ -156,32 +197,162 @@
 
 {{define "setup"}}
 {{template "shell-start" .}}
-<p class="intro">匯入前會以離線憑證鏈、CRL、PQC 金鑰與目錄資料驗證身分包；只把原本已加密的封包以權限 0600 儲存。</p>
+<p class="intro">身分包會以離線憑證鏈、CRL、PQC 金鑰與目錄資料驗證。只保存原本已加密的封包；在本機解鎖後才啟用節點 runtime。</p>
 {{if .SetupComplete}}
-  {{if .G2GEnabled}}
+  {{if .BundleActive}}
     <section class="notice">
       <h2>身分與節點設定已載入</h2>
       <p>Hybrid CryptoProvider、離線信任資料與靜態 Mixnet/SMTP 路由已啟用於目前執行程序。此研究原型不提供正式匿名通訊保證。</p>
     </section>
   {{else}}
     <section class="notice notice-warning">
-      <h2>封包已驗證並儲存</h2>
-      <p>目前執行程序沒有可用的私有 SMTP ingress 設定，因此不會啟用 G2G 通訊。</p>
+      <h2>找到已加密的身分包</h2>
+      <p>輸入身分包 PIN 以在本機解鎖並啟用節點。PIN 不會保存或寫入日誌。</p>
     </section>
+    {{if .Error}}<p class="notice notice-error" role="alert">{{.Error}}</p>{{end}}
+    <form class="bundle-form" method="post" action="/setup">
+      <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+      <label for="bundle-pin-unlock">身分包 PIN（6-12 位數字）</label>
+      <input id="bundle-pin-unlock" name="pin" type="password" inputmode="numeric" pattern="[0-9]{6,12}" minlength="6" maxlength="12" autocomplete="off" required>
+      <button class="button button-primary" type="submit">解鎖並啟用</button>
+    </form>
   {{end}}
 {{else}}
   <section class="notice notice-warning">
-    <h2>本機原型限制</h2>
-    <p>這只會驗證並安全儲存加密身分包，不會啟用 Mixnet 或 G2G 通訊，也不支援熱重載。</p>
+    <h2>啟用前請確認</h2>
+    <p>匯入後會在目前程序載入節點身分與靜態路由。這是研究原型，不提供正式匿名通訊或持久投遞保證。</p>
   </section>
   <form class="bundle-form" method="post" action="/setup" enctype="multipart/form-data">
     <input type="hidden" name="csrf" value="{{.CSRFToken}}">
     <label for="bundle">加密的 .resil v2 身分包</label>
     <input id="bundle" name="bundle" type="file" accept=".resil,application/octet-stream" required>
-    <label for="bundle-pin">身分包 PIN（6-12 位數字）</label>
-    <input id="bundle-pin" name="pin" type="password" inputmode="numeric" pattern="[0-9]{6,12}" minlength="6" maxlength="12" autocomplete="off" required>
+    <label for="bundle-pin-import">身分包 PIN（6-12 位數字）</label>
+    <input id="bundle-pin-import" name="pin" type="password" inputmode="numeric" pattern="[0-9]{6,12}" minlength="6" maxlength="12" autocomplete="off" required>
     <button class="button button-primary" type="submit">驗證並匯入</button>
   </form>
+{{end}}
+{{template "shell-end" .}}
+{{end}}
+
+{{define "mailboxes"}}
+{{template "shell-start" .}}
+<p class="intro">管理多組 SMTP/IMAP 信箱、查看寄件佇列，並以已簽章的自我測試郵件驗證實際收發。</p>
+{{if .Error}}<p class="notice notice-error" role="alert">{{.Error}}</p>{{end}}
+{{if .MailConfigError}}<p class="notice notice-error" role="alert">已保存的加密信箱設定無法解鎖或啟動。請確認管理員密碼及身分包狀態。</p>{{end}}
+{{if not .MailReady}}
+<section class="notice notice-warning">
+  <h2>尚未載入通訊身分</h2>
+  <p>請先前往「身分包設定」匯入有效的 .resil v2 套件。尚未啟用時不會保存或寄送信箱設定。</p>
+</section>
+{{else}}
+<section class="status-grid" aria-label="信箱服務狀態">
+  <article class="status-card"><h2>已設定帳號</h2><p class="metric">{{.MailStatus.AccountCount}}</p></article>
+  <article class="status-card"><h2>背景工作者</h2><p>{{if .MailStatus.Running}}執行中{{else}}尚未啟動{{end}}</p></article>
+  <article class="status-card"><h2>SMTP 寄件</h2><p>{{if .MailStatus.SendFailed}}最近發生錯誤{{else}}正常／等待寄件{{end}}</p></article>
+  <article class="status-card"><h2>IMAP 收件</h2><p>{{if .MailStatus.PollFailed}}最近輪詢失敗{{else}}正常／等待輪詢{{end}}</p></article>
+  <article class="status-card"><h2>待寄件／重試</h2><p class="metric">{{.MailQueuedCount}}</p></article>
+  <article class="status-card"><h2>已寄件</h2><p class="metric">{{.MailSentCount}}</p></article>
+  <article class="status-card"><h2>寄件失敗</h2><p class="metric">{{.MailFailedCount}}</p></article>
+</section>
+{{if .MailTestID}}<p class="notice" role="status">測試訊息 {{.MailTestID}}：{{.MailTestStatus}}</p>{{end}}
+<form class="bundle-form mailbox-form" method="post" action="/mailboxes/save">
+  <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+  <h2>有序信箱帳號</h2>
+  <p>依畫面順序作為主帳號與備援帳號。App Password 只會加密保存；已存在帳號留空代表保留原密碼。</p>
+  <div id="mail-account-list">
+  {{range .MailAccounts}}
+    <fieldset class="mail-account">
+      <legend>信箱帳號</legend>
+      <label>識別名稱<input name="account_id" value="{{.ID}}" maxlength="64" required></label>
+      <label>Email 地址<input name="email_address" type="email" value="{{.EmailAddress}}" required></label>
+      <label>SMTP Host:Port<input name="smtp_host_port" value="{{.SMTPHostPort}}" placeholder="smtp.example.org:465" required></label>
+      <label>SMTP 加密
+        <select name="smtp_mode">
+          <option value="implicit" {{if eq .SMTPMode "implicit"}}selected{{end}}>465 · Implicit TLS</option>
+          <option value="starttls" {{if eq .SMTPMode "starttls"}}selected{{end}}>587 · STARTTLS</option>
+        </select>
+      </label>
+      <label>IMAP Host:Port<input name="imap_host_port" value="{{.IMAPHostPort}}" placeholder="imap.example.org:993" required></label>
+      <label>IMAP 資料夾<input name="imap_mailbox" value="{{.IMAPMailbox}}" placeholder="INBOX"></label>
+      <label>使用者名稱<input name="username" value="{{.Username}}" autocomplete="username" required></label>
+      <label>App Password<input name="password" type="password" autocomplete="new-password" placeholder="新增帳號必填；既有帳號可留空"></label>
+      <label>連線逾時（秒）<input name="dial_timeout_seconds" type="number" min="1" max="300" value="{{.DialTimeout}}" required></label>
+      <label>每日寄件上限<input name="daily_quota_limit" type="number" min="1" max="1000000" value="{{.DailyQuota}}" required></label>
+      <button class="button button-quiet remove-mail-account" type="button">移除此帳號</button>
+    </fieldset>
+  {{else}}
+    <fieldset class="mail-account">
+      <legend>主信箱帳號</legend>
+      <label>識別名稱<input name="account_id" value="primary_mail" required></label>
+      <label>Email 地址<input name="email_address" type="email" required></label>
+      <label>SMTP Host:Port<input name="smtp_host_port" placeholder="smtp.example.org:465" required></label>
+      <label>SMTP 加密<select name="smtp_mode"><option value="implicit">465 · Implicit TLS</option><option value="starttls">587 · STARTTLS</option></select></label>
+      <label>IMAP Host:Port<input name="imap_host_port" placeholder="imap.example.org:993" required></label>
+      <label>IMAP 資料夾<input name="imap_mailbox" value="INBOX"></label>
+      <label>使用者名稱<input name="username" autocomplete="username" required></label>
+      <label>App Password<input name="password" type="password" autocomplete="new-password" required></label>
+      <label>連線逾時（秒）<input name="dial_timeout_seconds" type="number" min="1" max="300" value="10" required></label>
+      <label>每日寄件上限<input name="daily_quota_limit" type="number" min="1" max="1000000" value="500" required></label>
+      <button class="button button-quiet remove-mail-account" type="button">移除此帳號</button>
+    </fieldset>
+  {{end}}
+  </div>
+  <button id="add-mail-account" class="button button-quiet" type="button">新增備援信箱</button>
+  <h2>逐通道傳輸與 S/MIME 方案</h2>
+  <label for="g2g-delivery-mode">G2G 匿名軌道傳輸方式
+    <select id="g2g-delivery-mode" name="g2g_delivery_mode">
+      <option value="mixnet" {{if eq .ChannelPolicy.G2GDelivery "mixnet"}}selected{{end}}>Mixnet / 私有 relay（不經此處設定的 Gmail／Outlook 帳號）</option>
+      <option value="mailbox" {{if eq .ChannelPolicy.G2GDelivery "mailbox"}}selected{{end}}>外部信箱（Hybrid 加密；服務商可見收發地址 metadata）</option>
+    </select>
+  </label>
+  <label for="g2g-protection">G2G 信箱封裝
+    <select id="g2g-protection" name="g2g_protection">
+      <option value="hybrid-only" {{if eq .ChannelPolicy.G2GProtection "hybrid-only"}}selected{{end}}>Hybrid PQC 封包（不再加 CMS/S/MIME 外層）</option>
+      <option value="cms-smime" {{if eq .ChannelPolicy.G2GProtection "cms-smime"}}selected{{end}} {{if eq .ChannelPolicy.G2GDelivery "mixnet"}}disabled{{end}}>Hybrid PQC + CMS/S/MIME enveloped-data（僅外部信箱；需 RSA 收件憑證）</option>
+    </select>
+  </label>
+  <label for="broadcast-smime">Public Broadcast S/MIME
+    <select id="broadcast-smime" name="broadcast_smime">
+      <option value="hybrid-clear-signed" {{if eq .ChannelPolicy.BroadcastSMIME "hybrid-clear-signed"}}selected{{end}}>Hybrid PQC clear-signed S/MIME（目前最低政策）</option>
+      <option value="classical-clear-signed" disabled>Classical v1 clear-signed（此身分包政策禁止降級）</option>
+    </select>
+  </label>
+  <p>Mixnet 模式不使用外部信箱帳號傳送 G2G。選外部信箱時，無論是否加 CMS/S/MIME，服務商都能看到郵件路由 metadata；CMS 只保護內容，不隱藏郵件端點。</p>
+  <label class="checkbox-label"><input type="checkbox" name="confirm_metadata_exposure"> 若選外部信箱，我確認服務商可看見真實收發信箱與傳輸 metadata，且此模式不是匿名通訊。</label>
+  <label for="current-password">確認本機管理員密碼</label>
+  <input id="current-password" name="current_password" type="password" autocomplete="current-password" required>
+  <button class="button button-primary" type="submit">加密保存並啟動信箱服務</button>
+</form>
+<template id="mail-account-template">
+  <fieldset class="mail-account">
+    <legend>備援信箱帳號</legend>
+    <label>識別名稱<input name="account_id" maxlength="64" required></label>
+    <label>Email 地址<input name="email_address" type="email" required></label>
+    <label>SMTP Host:Port<input name="smtp_host_port" placeholder="smtp.example.org:587" required></label>
+    <label>SMTP 加密<select name="smtp_mode"><option value="implicit">465 · Implicit TLS</option><option value="starttls" selected>587 · STARTTLS</option></select></label>
+    <label>IMAP Host:Port<input name="imap_host_port" placeholder="imap.example.org:993" required></label>
+    <label>IMAP 資料夾<input name="imap_mailbox" value="INBOX"></label>
+    <label>使用者名稱<input name="username" autocomplete="username" required></label>
+    <label>App Password<input name="password" type="password" autocomplete="new-password" required></label>
+    <label>連線逾時（秒）<input name="dial_timeout_seconds" type="number" min="1" max="300" value="10" required></label>
+    <label>每日寄件上限<input name="daily_quota_limit" type="number" min="1" max="1000000" value="500" required></label>
+    <button class="button button-quiet remove-mail-account" type="button">移除此帳號</button>
+  </fieldset>
+</template>
+<div class="mail-actions">
+  {{range .MailAccounts}}
+    <form method="post" action="/mailboxes/test">
+      <input type="hidden" name="csrf" value="{{$.CSRFToken}}">
+      <input type="hidden" name="account_id" value="{{.ID}}">
+      <button class="button button-primary" type="submit">寄送 {{.ID}} 自我測試郵件</button>
+    </form>
+  {{end}}
+  <form method="post" action="/mailboxes/poll">
+    <input type="hidden" name="csrf" value="{{.CSRFToken}}">
+    <button class="button button-quiet" type="submit">立即檢查收件</button>
+  </form>
+</div>
+<p class="notice notice-warning">測試郵件是由本機 Hybrid CryptoProvider 簽署的公開測試公告，會寄至所選帳號並由 IMAP 輪詢驗簽；請勿把它當成機密或匿名通道。收件成功後不會顯示信箱密碼或郵件地址到系統日誌。</p>
 {{end}}
 {{template "shell-end" .}}
 {{end}}

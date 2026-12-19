@@ -30,6 +30,7 @@ type Options struct {
 	Now                time.Time
 	LeafNotBefore      time.Time
 	LeafNotAfter       time.Time
+	LeafEmailAddresses []string
 	RevokeLeaf         bool
 	RevokeIntermediate bool
 }
@@ -115,6 +116,7 @@ func GenerateChain(options Options) (*Chain, error) {
 	leafTemplate := &x509.Certificate{
 		SerialNumber:          leafSerial,
 		Subject:               pkix.Name{CommonName: "resil-test@example.invalid"},
+		EmailAddresses:        append([]string(nil), options.LeafEmailAddresses...),
 		NotBefore:             options.LeafNotBefore,
 		NotAfter:              options.LeafNotAfter,
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
